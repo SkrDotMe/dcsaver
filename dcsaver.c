@@ -26,7 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION     "1.3.1"
+#define VERSION     "1.3.2"
 #define MAX_COLS    512
 #define MAX_ROWS    200
 #define MAX_CELLS   (MAX_COLS * MAX_ROWS)
@@ -1027,10 +1027,12 @@ static int bounce(int *pos, int *dir, int max, int step)
 
 static void drift_step(void)
 {
-	int step = small_text ? 2 : 1, hits;
+	/* Plain characters can only move by whole rows, two pixels. The large
+	 * letters must do the same then, or the line below them lags behind. */
+	int step = small_text || info_shown ? 2 : 1, hits;
 
 	hits = bounce(&box_x, &drift.dx, cols - box_w, 1);
-	if (!small_text || tick % 2 == 0)
+	if (tick % step == 0)
 		hits += bounce(&box_y, &drift.dy, height - box_h, step);
 	place_text(box_x, box_y);
 	if (hits)
