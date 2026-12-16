@@ -1,8 +1,9 @@
 # dcsaver
 
 A lightweight terminal screensaver for Linux, written in plain C. It shows the
-host name, or any text you give it, in large letters with six animated themes.
-It works well over SSH and needs nothing but libc.
+host name, or any text you give it, in large letters with six animated themes,
+and the user name and the time below it. It works well over SSH and needs nothing
+but libc.
 
 ![The six themes](preview.png)
 
@@ -25,6 +26,7 @@ dcsaver                             # host name, random theme
 dcsaver -t fire                     # choose a theme
 dcsaver -t snow "Back at 14:30"     # your own text
 dcsaver -c 10                       # next theme every 10 minutes
+dcsaver --no-user --no-clock        # only the large text
 ssh -t server dcsaver               # run it on another machine
 ```
 
@@ -47,6 +49,9 @@ ssh is needed when you start dcsaver directly, because it needs a terminal.
 | `-f`, `--fps N` | frames per second, 1-30; lower is slower and uses less power |
 | `-d`, `--duration SEC` | end after SEC seconds |
 | `-s`, `--stats` | print the resources used at the end |
+| `--no-clock` | do not show the time |
+| `--no-user` | do not show the user name |
+| `--cpu` | also show how much CPU dcsaver itself uses |
 | `--color MODE` | `auto`, `true`, `256`, `16` or `none` |
 | `--ascii` | do not use block characters |
 | `--unicode` | use block characters whatever the locale is |
@@ -57,6 +62,15 @@ The letters are made as large as the terminal allows. Long texts are wrapped, an
 if a text does not fit even then, it is shown in normal characters. The built-in
 font covers ASCII and the accented letters of Latin-1, such as `äöåéñ`. Other
 characters are shown as `?`.
+
+The user name and the time are those of the machine dcsaver runs on, so over SSH
+they are the server's. Set `TZ` to see the time of another zone, for example
+`TZ=Europe/Helsinki dcsaver`. The line is left out if the terminal is too small
+for it.
+
+With `--cpu` the line also shows the CPU use of dcsaver, such as `cpu 0.07%`. It
+is a percentage of one core, averaged over the last 5 seconds. The work of the
+terminal and of ssh is not included.
 
 In every theme the text changes its place at least once a minute, so it does not
 burn in.
@@ -81,7 +95,7 @@ Measured for one minute per theme on x86-64 Ubuntu (WSL 2) with the text
 
 | | 80x24 | 200x50 |
 |---|---|---|
-| CPU, percent of one core | 0.07-0.09 % | 0.11-0.15 % |
+| CPU, percent of one core | 0.05-0.07 % | 0.08-0.13 % |
 | Wakeups per second | 6-10 | 6-10 |
 | Terminal output, `fire` | 17 KB/s | 49 KB/s |
 | Terminal output, other themes | 4-8 KB/s | 19-33 KB/s |
