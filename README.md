@@ -96,7 +96,7 @@ Measured for one minute per theme on x86-64 Ubuntu (WSL 2) with the text
 
 | | 80x24 | 200x50 |
 |---|---|---|
-| CPU, percent of one core | 0.05-0.07 % | 0.08-0.13 % |
+| CPU, percent of one core | 0.05-0.09 % | 0.08-0.18 % |
 | Wakeups per second | 6-10 | 6-10 |
 | Terminal output, `fire` | 17 KB/s | 49 KB/s |
 | Terminal output, other themes | 4-8 KB/s | 19-33 KB/s |
@@ -122,6 +122,9 @@ How it gets there:
 - True color is used if `COLORTERM` says so, and otherwise 256 or 16 colors
   depending on `TERM`. SSH usually does not pass `COLORTERM` on; use
   `--color true` if your terminal supports it. `NO_COLOR` is respected.
+- With 16 colors the letters have a single color instead of a blend. `TERM` is
+  often just `screen` or `xterm` although the terminal has 256 colors; try
+  `--color 256` then.
 - Block characters are used when the locale is UTF-8, and plain ASCII otherwise.
   If your SSH session has no UTF-8 locale but your terminal supports it, use
   `--unicode`.
