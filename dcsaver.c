@@ -26,7 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION     "1.3.2"
+#define VERSION     "1.3.3"
 #define MAX_COLS    512
 #define MAX_ROWS    200
 #define MAX_CELLS   (MAX_COLS * MAX_ROWS)
@@ -1479,7 +1479,7 @@ static const struct theme {
 	void (*init)(void), (*step)(void);
 } themes[] = {
 	{ "drift",  "bounces around and changes color at every edge",
-	  10, 75, drift_init, drift_step },
+	  7, 75, drift_init, drift_step },
 	{ "matrix", "falling characters uncover the text",
 	  10, 90, matrix_init, matrix_step },
 	{ "snow",   "snow gathers on the letters",
