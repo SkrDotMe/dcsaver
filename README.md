@@ -1,0 +1,117 @@
+# dcsaver
+
+A lightweight terminal screensaver for Linux, written in plain C. It shows the
+host name, or any text you give it, in large letters with six animated themes.
+It works well over SSH and needs nothing but libc.
+
+![The six themes](preview.png)
+
+## Build
+
+You need a C compiler and make.
+
+```sh
+make
+sudo make install          # optional, installs to /usr/local/bin
+```
+
+`make static` builds a single file without any shared libraries. You can copy it
+to other Linux machines with the same processor architecture.
+
+## Usage
+
+```sh
+dcsaver                             # host name, random theme
+dcsaver -t fire                     # choose a theme
+dcsaver -t snow "Back at 14:30"     # your own text
+dcsaver -c 10                       # next theme every 10 minutes
+ssh -t server dcsaver               # run it on another machine
+```
+
+Any key ends it, and the left and right arrow keys switch themes. The `-t` of
+ssh is needed when you start dcsaver directly, because it needs a terminal.
+
+| Theme | |
+|---|---|
+| `drift` | bounces around and changes color at every edge |
+| `matrix` | falling characters uncover the text |
+| `snow` | snow gathers on the letters |
+| `fire` | the letters burn |
+| `stars` | a flight through space |
+| `life` | Conway's game of life grows out of the text |
+
+| Option | |
+|---|---|
+| `-t`, `--theme NAME` | theme, or `random` (the default) |
+| `-c`, `--cycle MIN` | switch to the next theme every MIN minutes |
+| `-f`, `--fps N` | frames per second, 1-30; lower is slower and uses less power |
+| `-d`, `--duration SEC` | end after SEC seconds |
+| `-s`, `--stats` | print the resources used at the end |
+| `--color MODE` | `auto`, `true`, `256`, `16` or `none` |
+| `--ascii` | do not use block characters |
+| `--unicode` | use block characters whatever the locale is |
+| `-h`, `--help` | show the help |
+| `-V`, `--version` | show the version |
+
+The letters are made as large as the terminal allows. Long texts are wrapped, and
+if a text does not fit even then, it is shown in normal characters. The built-in
+font covers ASCII and the accented letters of Latin-1, such as `äöåéñ`. Other
+characters are shown as `?`.
+
+In every theme the text changes its place at least once a minute, so it does not
+burn in.
+
+### Starting it automatically
+
+tmux can start dcsaver when nobody has pressed a key for a while. Add this to
+`~/.tmux.conf`:
+
+```
+set -g lock-after-time 300
+set -g lock-command "dcsaver"
+```
+
+This is only a screensaver. It does not ask for a password, so it does not
+protect your session.
+
+## Resource usage
+
+Measured for one minute per theme on x86-64 Ubuntu (WSL 2) with the text
+`build-box` and 256 colors:
+
+| | 80x24 | 200x50 |
+|---|---|---|
+| CPU, percent of one core | 0.07-0.09 % | 0.11-0.15 % |
+| Wakeups per second | 6-10 | 6-10 |
+| Terminal output, `fire` | 17 KB/s | 49 KB/s |
+| Terminal output, other themes | 4-8 KB/s | 19-33 KB/s |
+| Memory | 2.1 MB | 2.2 MB |
+
+Your terminal emulator uses power to draw the output as well. For the least work
+at both ends, choose `snow` or lower the frame rate, for example `-f 4`. Use
+`dcsaver -s -d 60` to measure your own setup.
+
+How it gets there:
+
+- One thread sleeps in `ppoll()` between frames and runs at 6 to 10 frames per
+  second. The kernel may delay it by up to 20 ms to combine wakeups.
+- Only the cells that changed are sent, in a single write per frame.
+- The themes are designed to change few cells. In `drift`, for example, the
+  colors stay in place while the text moves over them, so only the edges of the
+  letters are redrawn.
+- Writes never block. If the connection is slow or stalled, dcsaver skips frames
+  and sleeps until the terminal accepts output again.
+
+## Terminal notes
+
+- True color is used if `COLORTERM` says so, and otherwise 256 or 16 colors
+  depending on `TERM`. SSH usually does not pass `COLORTERM` on; use
+  `--color true` if your terminal supports it. `NO_COLOR` is respected.
+- Block characters are used when the locale is UTF-8, and plain ASCII otherwise.
+  If your SSH session has no UTF-8 locale but your terminal supports it, use
+  `--unicode`.
+- The terminal is restored on exit, also when dcsaver is ended by a signal.
+
+## License
+
+[MIT](LICENSE)

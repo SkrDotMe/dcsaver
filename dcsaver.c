@@ -1,0 +1,1656 @@
+/*
+ * dcsaver - a lightweight terminal screensaver that shows a host name or text
+ * SPDX-License-Identifier: MIT
+ *
+ * Single thread, no timers besides ppoll(), no libraries besides libc. Every
+ * frame is drawn into memory and compared with the previous one, and only the
+ * cells that changed are sent to the terminal, in one non-blocking write. If
+ * the terminal or the SSH link cannot keep up, frames are skipped.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#define VERSION     "1.0.0"
+#define MAX_COLS    512
+#define MAX_ROWS    200
+#define MAX_CELLS   (MAX_COLS * MAX_ROWS)
+#define MAX_TEXT    256   /* characters */
+#define MAX_LINES   8     /* after wrapping */
+#define MAX_SCALE   12
+#define CELL_BYTES  56    /* longest output for one cell, see flush_frame() */
+#define SYNC_MIN    512   /* smaller frames are sent without sync markers */
+#define TIMER_SLACK 20000000 /* ns, lets the kernel merge our wakeups */
+#define MOVE_PERIOD 60    /* s between moves of the text, against burn-in */
+
+#define ARRAY_LEN(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* ------------------------------------------------------------------ state */
+
+/*
+ * The canvas has one pixel per column and two per row, which makes pixels
+ * roughly square. A pixel is an index into the palette; 0 is the background.
+ */
+static uint8_t canvas[MAX_CELLS * 2];
+static uint8_t layer[MAX_CELLS * 2];   /* scratch for the running theme */
+static uint8_t layer2[MAX_CELLS * 2];
+
+/* A cell is character | foreground << 16 | background << 24. */
+static uint32_t back[MAX_CELLS], front[MAX_CELLS];
+#define CELL(ch, fg, bg) \
+	((uint32_t)(ch) | (uint32_t)(fg) << 16 | (uint32_t)(bg) << 24)
+#define BLANK     CELL(' ', 0, 0)
+#define CH_UPPER  0x2580
+#define CH_LOWER  0x2584
+#define CH_FULL   0x2588
+
+static int cols = 80, rows = 24, height = 48; /* height is in pixels */
+
+static uint32_t text[MAX_TEXT];        /* code points */
+static int text_len;
+static uint8_t mask[MAX_CELLS * 2];    /* the enlarged text, text_w per row */
+static int text_w, text_h, text_x, text_y, text_scale;
+static int small_text;                 /* does not fit: use plain characters */
+
+static enum { C_AUTO, C_NONE, C_16, C_256, C_TRUE } color_mode;
+static int utf8 = -1;
+static uint32_t rng = 2463534242u;
+static unsigned tick;                  /* frames since the theme started */
+static int fps;
+
+static int tty = -1;
+static struct termios saved_tio;
+static volatile sig_atomic_t quit, resized;
+
+/* ---------------------------------------------------------------- helpers */
+
+static int64_t mono_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+/* Uniform random number in 0..n-1 (xorshift32). */
+static inline uint32_t rnd(uint32_t n)
+{
+	rng ^= rng << 13;
+	rng ^= rng >> 17;
+	rng ^= rng << 5;
+	return (uint32_t)(((uint64_t)rng * n) >> 32);
+}
+
+static inline uint32_t hash(uint32_t v)
+{
+	v = (v ^ (v >> 16)) * 0x45d9f3bu;
+	v = (v ^ (v >> 16)) * 0x45d9f3bu;
+	return v ^ (v >> 16);
+}
+
+static inline int clamp(int v, int lo, int hi)
+{
+	return v < lo ? lo : v > hi ? hi : v;
+}
+
+/* ------------------------------------------------------------------- font */
+
+/*
+ * 5x7 glyphs for '!' to '~' with two more rows for descenders, twelve glyphs
+ * to a strip. Empty columns are trimmed, so the font is proportional.
+ */
+#define GLYPH_COLS  5
+#define GLYPH_ROWS  9
+#define STRIP_LEN   12
+
+static const char font[][GLYPH_ROWS][STRIP_LEN * (GLYPH_COLS + 1)] = {
+	/* !     "     #     $     %     &     '     (     )     *     +     , */
+	{
+		"#     # #    # #    #   ##  #  ##   #       #   #                      ",
+		"#     # #    # #   #### ##  # #  #  #      #     #      #     #        ",
+		"#           ##### # #      #  # #         #       #   # # #   #        ",
+		"#            # #   ###    #    #          #       #    ###  #####      ",
+		"#           #####   # #  #    # # #       #       #   # # #   #        ",
+		"             # #  ####  #  ## #  #         #     #      #     #    #   ",
+		"#            # #    #   #  ##  ## #         #   #                  #   ",
+		"                                                                  #    ",
+		"                                                                       ",
+	},
+	/* -     .     /     0     1     2     3     4     5     6     7     8 */
+	{
+		"                #  ###   #     ###  #####    #  #####   ##  #####  ### ",
+		"                # #   # ##    #   #    #    ##  #      #        # #   #",
+		"               #  #  ##  #        #   #    # #  ####  #        #  #   #",
+		"####          #   # # #  #       #     #  #  #      # ####    #    ### ",
+		"             #    ##  #  #      #       # #####     # #   #  #    #   #",
+		"      ##    #     #   #  #     #    #   #    #  #   # #   #  #    #   #",
+		"      ##    #      ###  ###   #####  ###     #   ###   ###   #     ### ",
+		"                                                                       ",
+		"                                                                       ",
+	},
+	/* 9     :     ;     <     =     >     ?     @     A     B     C     D */
+	{
+		" ###                 #        #      ###   ###   ###  ####   ###  #### ",
+		"#   # ##    ##      #          #    #   # #   # #   # #   # #   # #   #",
+		"#   # ##    ##     #    ####    #       # # ### #   # #   # #     #   #",
+		" ####             #              #     #  # # # ##### ####  #     #   #",
+		"    # ##    ##     #    ####    #     #   # ### #   # #   # #     #   #",
+		"   #  ##     #      #          #          #     #   # #   # #   # #   #",
+		" ##         #        #        #       #    ###  #   # ####   ###  #### ",
+		"                                                                       ",
+		"                                                                       ",
+	},
+	/* E     F     G     H     I     J     K     L     M     N     O     P */
+	{
+		"##### #####  ###  #   # ###     ### #   # #     #   # #   #  ###  #### ",
+		"#     #     #   # #   #  #       #  #  #  #     ## ## #   # #   # #   #",
+		"#     #     #     #   #  #       #  # #   #     # # # ##  # #   # #   #",
+		"####  ####  # ### #####  #       #  ##    #     # # # # # # #   # #### ",
+		"#     #     #   # #   #  #       #  # #   #     #   # #  ## #   # #    ",
+		"#     #     #   # #   #  #    #  #  #  #  #     #   # #   # #   # #    ",
+		"##### #      #### #   # ###    ##   #   # ##### #   # #   #  ###  #    ",
+		"                                                                       ",
+		"                                                                       ",
+	},
+	/* Q     R     S     T     U     V     W     X     Y     Z     [     \ */
+	{
+		" ###  ####   #### ##### #   # #   # #   # #   # #   # ##### ###   #    ",
+		"#   # #   # #       #   #   # #   # #   # #   # #   #     # #     #    ",
+		"#   # #   # #       #   #   # #   # #   #  # #  #   #    #  #      #   ",
+		"#   # ####   ###    #   #   # #   # # # #   #    # #    #   #       #  ",
+		"# # # # #       #   #   #   # #   # # # #  # #    #    #    #        # ",
+		"#  #  #  #      #   #   #   #  # #  # # # #   #   #   #     #         #",
+		" ## # #   # ####    #    ###    #    # #  #   #   #   ##### ###       #",
+		"                                                                       ",
+		"                                                                       ",
+	},
+	/* ]     ^     _     `     a     b     c     d     e     f     g     h */
+	{
+		"###     #         #           #               #         ##        #    ",
+		"  #    # #         #          #               #        #          #    ",
+		"  #   #   #              ###  # ##   ###   ## #  ###  ####   #### # ## ",
+		"  #                         # ##  # #     #  ## #   #  #    #   # ##  #",
+		"  #                      #### #   # #     #   # #####  #    #   # #   #",
+		"  #                     #   # #   # #   # #   # #      #    #   # #   #",
+		"###         #####        #### ####   ###   ####  ###   #     #### #   #",
+		"                                                                #      ",
+		"                                                             ###       ",
+	},
+	/* i     j     k     l     m     n     o     p     q     r     s     t */
+	{
+		"#       #   #     #                                                #   ",
+		"            #     #                                                #   ",
+		"#       #   #  #  #     ## #  # ##   ###  ####   #### # ##   #### #### ",
+		"#       #   # #   #     # # # ##  # #   # #   # #   # ##    #      #   ",
+		"#       #   ##    #     # # # #   # #   # #   # #   # #      ###   #   ",
+		"#       #   # #   #     # # # #   # #   # #   # #   # #         #  #   ",
+		"#       #   #  #   #    # # # #   #  ###  ####   #### #     ####    ## ",
+		"      # #                                 #         #                  ",
+		"       #                                  #         #                  ",
+	},
+	/* u     v     w     x     y     z     {     |     }     ~ */
+	{
+		"                                      ##  #     ##                     ",
+		"                                     #    #       #                    ",
+		"#   # #   # #   # #   # #   # #####  #    #       #    #               ",
+		"#   # #   # #   #  # #  #   #    #  #     #        #  # # #            ",
+		"#   # #   # # # #   #   #   #   #    #    #       #      #             ",
+		"#  ##  # #  # # #  # #  #   #  #     #    #       #                    ",
+		" ## #   #    # #  #   #  #### #####   ##  #     ##                     ",
+		"                            #                                          ",
+		"                         ###                                           ",
+	},
+};
+
+/* Accents, drawn in the two rows above a letter (the cedilla: below it). */
+enum { M_NONE, M_GRAVE, M_ACUTE, M_CIRC, M_TILDE, M_DIAER, M_RING, M_CEDIL };
+static const char marks[][2][GLYPH_COLS + 1] = {
+	[M_GRAVE] = { " #   ", "  #  " },
+	[M_ACUTE] = { "   # ", "  #  " },
+	[M_CIRC]  = { "  #  ", " # # " },
+	[M_TILDE] = { " ## #", "#  # " },
+	[M_DIAER] = { " # # ", "     " },
+	[M_RING]  = { " ### ", " # # " },
+	[M_CEDIL] = { "  #  ", " #   " },
+};
+
+/* Latin-1 letters from U+00C0 as a base letter and an accent. */
+static const char latin_base[] =
+	"AAAAAA?CEEEEIIII" "?NOOOOO?OUUUUY??"
+	"aaaaaa?ceeeeiiii" "?nooooo?ouuuuy?y";
+static const char latin_mark[] =
+	"1234560712351235" "0412345001235200"
+	"1234560712351235" "0412345001235205";
+
+#define CELL_ROWS  11 /* accent, 7 rows of letter, descender */
+
+/* Decode a code point into 5x11 bits and return its width, trimmed. */
+static int glyph(uint32_t c, uint8_t out[CELL_ROWS], int *above, int *below)
+{
+	int mark = M_NONE, base, used = 0, left = 0, width = GLYPH_COLS;
+
+	memset(out, 0, CELL_ROWS);
+	if (c == ' ' || c == 0xa0)
+		return 3;
+	if (c >= 0xc0 && c <= 0xff) {
+		mark = latin_mark[c - 0xc0] - '0';
+		c = (unsigned char)latin_base[c - 0xc0];
+	}
+	if (c < '!' || c > '~')
+		c = '?';
+	base = (int)c - '!';
+	for (int y = 0; y < GLYPH_ROWS; y++) {
+		const char *s = &font[base / STRIP_LEN][y]
+				     [base % STRIP_LEN * (GLYPH_COLS + 1)];
+		for (int x = 0; x < GLYPH_COLS; x++)
+			out[y + 2] |= (s[x] == '#') << x;
+	}
+	if (mark) {
+		int y = mark == M_CEDIL ? 9 : c >= 'a' ? 2 : 0;
+		if (c == 'i') {
+			/* drop the dot, put the stem below the accent */
+			out[2] = 0;
+			for (int i = 4; i < 9; i++)
+				out[i] = 1 << 2;
+		}
+		for (int i = 0; i < 2; i++)
+			for (int x = 0; x < GLYPH_COLS; x++)
+				out[y + i] |= (marks[mark][i][x] == '#') << x;
+	}
+	*above |= out[0] | out[1];
+	*below |= out[9] | out[10];
+	for (int y = 0; y < CELL_ROWS; y++)
+		used |= out[y];
+	while (!(used & 1 << left))
+		left++;
+	while (!(used & 1 << (width - 1)))
+		width--;
+	for (int y = 0; y < CELL_ROWS; y++)
+		out[y] >>= left;
+	return width - left;
+}
+
+/* ----------------------------------------------------------------- layout */
+
+struct line { int start, len, width; };
+
+/* How eagerly a line may be broken to make the letters larger. */
+enum { WRAP_NONE, WRAP_SPACE, WRAP_PUNCT, NWRAPS };
+
+static int can_break(uint32_t c, int wrap)
+{
+	return (wrap >= WRAP_SPACE && c == ' ') ||
+	       (wrap >= WRAP_PUNCT && (c == '-' || c == '.' || c == '_' ||
+				       c == '/' || c == '@' || c == ':'));
+}
+
+/* Split the text into lines at most `limit` wide. Returns the line count, or
+ * 0 if that is not possible. */
+static int wrap_lines(const uint8_t *adv, int limit, int wrap, struct line *ln)
+{
+	int n = 0, i = 0;
+
+	while (i < text_len) {
+		int start = i, w = 0, brk = -1, end, next;
+		while (i < text_len && text[i] != '\n') {
+			if (w + adv[i] - 1 > limit && text[i] != ' ')
+				break;
+			w += adv[i];
+			if (can_break(text[i], wrap))
+				brk = i;
+			i++;
+		}
+		end = next = i;
+		if (i < text_len && text[i] == '\n') {
+			next = i + 1;
+		} else if (i < text_len) {
+			if (brk < 0)
+				return 0;
+			end = next = brk + 1;
+		}
+		while (end > start && text[end - 1] == ' ')
+			end--;
+		if (n == MAX_LINES)
+			return 0;
+		w = 0;
+		for (int k = start; k < end; k++)
+			w += adv[k];
+		ln[n].start = start;
+		ln[n].len = end - start;
+		ln[n++].width = w ? w - 1 : 0;
+		i = next;
+	}
+	return n;
+}
+
+/*
+ * Whether pixel (u,v) of an s*s block belongs to the letter. `n` has the
+ * 3x3 font pixels around the block. Corners on a diagonal are cut or filled,
+ * which turns staircases into slopes.
+ */
+static int smooth(uint8_t n[3][3], int u, int v, int s)
+{
+	int vert, horz, far_vert, far_horz;
+
+	vert     = v * 2 < s ? n[0][1] : n[2][1];
+	far_vert = v * 2 < s ? n[2][1] : n[0][1];
+	horz     = u * 2 < s ? n[1][0] : n[1][2];
+	far_horz = u * 2 < s ? n[1][2] : n[1][0];
+	u = u * 2 < s ? u : s - 1 - u;
+	v = v * 2 < s ? v : s - 1 - v;
+	if (u + v < s / 2 && vert == horz && vert != far_horz &&
+	    horz != far_vert)
+		return vert;
+	return n[1][1];
+}
+
+/* Choose the size of the text, at most the given percentage of the screen,
+ * and draw it into mask[]. */
+static void layout(int percent)
+{
+	static uint8_t bits[MAX_TEXT][CELL_ROWS];
+	static uint8_t grid[MAX_LINES * (CELL_ROWS + 2) + 2][MAX_COLS + 2];
+	uint8_t adv[MAX_TEXT] = { 0 }, width[MAX_TEXT] = { 0 };
+	struct line ln[MAX_LINES], best[MAX_LINES] = { 0 };
+	int above = 0, below = 0, top, line_h, w1 = 0, n = 0, s = 0;
+	int max_w = cols * percent / 100, max_h = height * percent / 100;
+
+	for (int i = 0; i < text_len; i++) {
+		if (text[i] != '\n')
+			width[i] = glyph(text[i], bits[i], &above, &below);
+		adv[i] = width[i] + 1;
+	}
+	top = above ? 0 : 2;
+	line_h = (below ? CELL_ROWS : 9) - top;
+
+	/* Wrap only if the text would be tiny otherwise. */
+	for (int wrap = 0; wrap < NWRAPS && s < 2; wrap++) {
+		if (wrap == WRAP_PUNCT && s)
+			break;
+		for (int try = MAX_SCALE; try > s; try--) {
+			/* the smallest size may use the whole screen */
+			int lw = try > 1 ? max_w / try : cols;
+			int lh = try > 1 ? max_h / try : height;
+			int k = wrap_lines(adv, lw, wrap, ln);
+			if (k && k * (line_h + 2) - 2 <= lh) {
+				s = try;
+				n = k;
+				memcpy(best, ln, sizeof(best));
+				break;
+			}
+		}
+	}
+
+	small_text = !s;
+	text_scale = s ? s : 1;
+	if (small_text) {
+		text_w = text_len < cols ? text_len : cols;
+		text_h = 2;
+		for (int i = 0; i < text_w; i++)
+			mask[i] = mask[text_w + i] =
+				text[i] != ' ' && text[i] != '\n';
+		return;
+	}
+
+	for (int i = 0; i < n; i++)
+		if (best[i].width > w1)
+			w1 = best[i].width;
+	memset(grid, 0, sizeof(grid));
+	for (int i = 0; i < n; i++) {
+		int x0 = 1 + (w1 - best[i].width) / 2;
+		int y0 = 1 + i * (line_h + 2);
+		for (int k = best[i].start; k < best[i].start + best[i].len; k++) {
+			for (int y = 0; y < line_h; y++)
+				for (int x = 0; x < width[k]; x++)
+					grid[y0 + y][x0 + x] =
+						bits[k][top + y] >> x & 1;
+			x0 += adv[k];
+		}
+	}
+
+	text_w = w1 * s;
+	text_h = (n * (line_h + 2) - 2) * s;
+	for (int y = 0; y < text_h; y++) {
+		for (int x = 0; x < text_w; x++) {
+			int gx = x / s + 1, gy = y / s + 1;
+			uint8_t near[3][3];
+			for (int j = 0; j < 3; j++)
+				memcpy(near[j], &grid[gy - 1 + j][gx - 1], 3);
+			mask[y * text_w + x] = smooth(near, x % s, y % s, s);
+		}
+	}
+}
+
+static void center_text(void)
+{
+	text_x = (cols - text_w) / 2;
+	text_y = (height - text_h) / 2 & ~1;
+}
+
+/* Move the text to a random place. */
+static void move_text(void)
+{
+	text_x = rnd(cols - text_w + 1);
+	text_y = rnd(height - text_h + 1) & ~1;
+}
+
+static int time_to_move(void)
+{
+	return tick && tick % (unsigned)(MOVE_PERIOD * fps) == 0;
+}
+
+/* Whether a canvas pixel is covered by the text. */
+static inline int on_text(int x, int y)
+{
+	x -= text_x;
+	y -= text_y;
+	return (unsigned)x < (unsigned)text_w && (unsigned)y < (unsigned)text_h &&
+	       mask[y * text_w + x];
+}
+
+/* Iterate over the pixels of the text: tx,ty in the text, p on the canvas. */
+#define FOR_TEXT(tx, ty, p)                                                   \
+	for (int ty = 0; ty < text_h; ty++)                                   \
+		for (int tx = 0, p = (text_y + ty) * cols + text_x;           \
+		     tx < text_w; tx++, p++)                                  \
+			if (mask[ty * text_w + tx])
+
+/* ---------------------------------------------------------------- palette */
+
+struct rgb { uint8_t r, g, b; };
+#define RGB(r, g, b) ((struct rgb){ (r), (g), (b) })
+
+static struct rgb palette[256];
+static uint8_t ansi[256];      /* the closest of the 16 standard colors */
+static char sgr[256][20];      /* "8;5;123", to follow a 3 or 4 */
+static uint8_t canon[256];     /* first index that looks the same */
+
+static const struct rgb ansi16[16] = {
+	{ 0, 0, 0 },       { 170, 0, 0 },    { 0, 170, 0 },    { 170, 85, 0 },
+	{ 0, 0, 170 },     { 170, 0, 170 },  { 0, 170, 170 },  { 170, 170, 170 },
+	{ 85, 85, 85 },    { 255, 85, 85 },  { 85, 255, 85 },  { 255, 255, 85 },
+	{ 85, 85, 255 },   { 255, 85, 255 }, { 85, 255, 255 }, { 255, 255, 255 },
+};
+
+/* Fill n palette entries from `first` with a blend of two colors. */
+static void gradient(int first, int n, struct rgb a, struct rgb b)
+{
+	int d = n > 1 ? n - 1 : 1;
+	for (int i = 0; i < n; i++)
+		palette[first + i] = RGB(a.r + (b.r - a.r) * i / d,
+					 a.g + (b.g - a.g) * i / d,
+					 a.b + (b.b - a.b) * i / d);
+}
+
+static int distance(struct rgb a, struct rgb b)
+{
+	int r = a.r - b.r, g = a.g - b.g, bl = a.b - b.b;
+	return 3 * r * r + 4 * g * g + 2 * bl * bl;
+}
+
+static int cube_level(int v)
+{
+	return v < 48 ? 0 : v < 115 ? 1 : (v - 35) / 40;
+}
+
+/* The closest color of the 256 color palette, but never black. */
+static int nearest256(struct rgb c)
+{
+	int r = cube_level(c.r), g = cube_level(c.g), b = cube_level(c.b);
+	int gray = clamp(((c.r + c.g + c.b) / 3 - 3) / 10, 0, 23);
+	int v = 8 + gray * 10;
+	struct rgb cube = RGB(r ? 55 + r * 40 : 0, g ? 55 + g * 40 : 0,
+			      b ? 55 + b * 40 : 0);
+
+	if (!(r | g | b) || distance(c, RGB(v, v, v)) < distance(c, cube))
+		return 232 + gray;
+	return 16 + 36 * r + 6 * g + b;
+}
+
+static int nearest16(struct rgb c)
+{
+	int best = 1;
+	for (int i = 2; i < 16; i++)
+		if (distance(c, ansi16[i]) < distance(c, ansi16[best]))
+			best = i;
+	return best;
+}
+
+/* Prepare the escape sequences for the palette of a theme. */
+static void build_palette(void)
+{
+	for (int i = 0; i < 256; i++) {
+		struct rgb c = palette[i];
+		ansi[i] = i ? nearest16(c) : 0;
+		if (color_mode == C_TRUE)
+			snprintf(sgr[i], sizeof(sgr[i]), "8;2;%d;%d;%d",
+				 c.r, c.g, c.b);
+		else if (color_mode == C_256)
+			snprintf(sgr[i], sizeof(sgr[i]), "8;5;%d",
+				 i ? nearest256(c) : 16);
+		else if (color_mode == C_16)
+			snprintf(sgr[i], sizeof(sgr[i]), "%d", ansi[i]);
+		else
+			sgr[i][0] = '\0';
+		canon[i] = i;
+		for (int k = 1; k < i; k++) {
+			if (!strcmp(sgr[k], sgr[i])) {
+				canon[i] = k;
+				break;
+			}
+		}
+	}
+}
+
+/* ----------------------------------------------------------------- output */
+
+static char out[MAX_CELLS * CELL_BYTES + 64];
+static size_t out_len, out_pos;
+static int pen_fg, pen_bg;         /* colors the terminal has now, -1 unknown */
+static uint64_t total_bytes, total_frames, total_wakeups;
+
+static inline void put_str(const char *s)
+{
+	while (*s)
+		out[out_len++] = *s++;
+}
+
+static void put_num(unsigned v)
+{
+	char b[10];
+	int n = 0;
+	do
+		b[n++] = '0' + v % 10;
+	while (v /= 10);
+	while (n)
+		out[out_len++] = b[--n];
+}
+
+/* base: 3 for the foreground, 4 for the background */
+static void put_color(int base, int c)
+{
+	if (color_mode == C_16) {
+		put_num(ansi[c] < 8 ? base * 10 + ansi[c] :
+				      base * 10 + 60 + ansi[c] - 8);
+	} else {
+		put_num(base);
+		put_str(sgr[c]);
+	}
+}
+
+static void set_pen(uint32_t cell)
+{
+	int fg = cell >> 16 & 255, bg = cell >> 24;
+	int need_fg = fg && fg != pen_fg;
+	int need_bg = bg != pen_bg && (cell & 0xffff) != CH_FULL;
+
+	if (color_mode == C_NONE || !(need_fg || need_bg))
+		return;
+	put_str("\033[");
+	if (need_fg) {
+		put_color(3, fg);
+		pen_fg = fg;
+	}
+	if (need_bg) {
+		if (need_fg)
+			out[out_len++] = ';';
+		put_color(4, bg);
+		pen_bg = bg;
+	}
+	out[out_len++] = 'm';
+}
+
+static void put_char(uint32_t c)
+{
+	if (c < 0x80) {
+		out[out_len++] = c;
+	} else if (c < 0x800) {
+		out[out_len++] = 0xc0 | c >> 6;
+		out[out_len++] = 0x80 | (c & 63);
+	} else {
+		out[out_len++] = 0xe0 | c >> 12;
+		out[out_len++] = 0x80 | (c >> 6 & 63);
+		out[out_len++] = 0x80 | (c & 63);
+	}
+}
+
+/* Queue the cells of back[] that differ from what the terminal shows. */
+static void flush_frame(void)
+{
+	static const char sync_on[] = "\033[?2026h", sync_off[] = "\033[?2026l";
+	const size_t reserve = sizeof(sync_on) - 1;
+
+	out_len = out_pos = reserve;
+	for (int y = 0; y < rows; y++) {
+		uint32_t *b = back + y * cols, *f = front + y * cols;
+		int at = -1; /* column of the cursor, -1 = not in this row */
+
+		if (!memcmp(b, f, cols * sizeof(*b)))
+			continue;
+		for (int x = 0; x < cols; x++) {
+			if (b[x] == f[x])
+				continue;
+			if (at < 0) {
+				put_str("\033[");
+				put_num(y + 1);
+				out[out_len++] = ';';
+				put_num(x + 1);
+				out[out_len++] = 'H';
+			} else if (at < x) {
+				put_str("\033[");
+				if (x - at > 1)
+					put_num(x - at);
+				out[out_len++] = 'C';
+			}
+			set_pen(b[x]);
+			put_char(b[x] & 0xffff);
+			f[x] = b[x];
+			at = x + 1;
+		}
+	}
+	total_frames++;
+	if (out_len == reserve) {
+		out_len = out_pos = 0;
+	} else if (out_len >= SYNC_MIN) {
+		/* show big changes at once; ignored by terminals without it */
+		memcpy(out, sync_on, reserve);
+		out_pos = 0;
+		put_str(sync_off);
+	}
+}
+
+/* Send queued output. What the terminal does not take yet stays queued. */
+static void send_output(void)
+{
+	while (out_pos < out_len) {
+		ssize_t n = write(tty, out + out_pos, out_len - out_pos);
+		if (n < 0) {
+			if (errno != EAGAIN && errno != EINTR)
+				quit = 1; /* the terminal is gone */
+			return;
+		}
+		out_pos += n;
+		total_bytes += n;
+	}
+	out_len = out_pos = 0;
+}
+
+/* Put a character on a cell that is otherwise empty. */
+static inline void overlay(int cx, int cy, uint32_t ch, int color)
+{
+	uint32_t *c = &back[cy * cols + cx];
+	if (*c == BLANK)
+		*c = CELL(ch, canon[color], 0);
+}
+
+/* Convert the canvas into cells. */
+static void compose(void)
+{
+	int plain = !utf8 || color_mode == C_NONE;
+
+	for (int y = 0; y < rows; y++) {
+		const uint8_t *up = canvas + y * 2 * cols, *lo = up + cols;
+		uint32_t *c = back + y * cols;
+		for (int x = 0; x < cols; x++) {
+			int u, l;
+			if (!(up[x] | lo[x])) {
+				c[x] = BLANK;
+				continue;
+			}
+			u = canon[up[x]];
+			l = canon[lo[x]];
+			if (u && l && (u == l || plain))
+				c[x] = utf8 ? CELL(CH_FULL, u, 0) :
+				       color_mode == C_NONE ? CELL('#', u, 0) :
+				       CELL(' ', 0, u);
+			else if (!l)
+				c[x] = CELL(utf8 ? CH_UPPER : '"', u, 0);
+			else if (!u)
+				c[x] = CELL(utf8 ? CH_LOWER : '_', l, 0);
+			else
+				c[x] = CELL(CH_UPPER, u, l);
+		}
+	}
+	if (small_text) {
+		int y = text_y / 2;
+		for (int i = 0; i < text_w; i++) {
+			int color = canon[canvas[y * 2 * cols + text_x + i]];
+			if (mask[i] && color)
+				back[y * cols + text_x + i] = CELL(
+					utf8 || text[i] < 0x80 ? text[i] : '?',
+					color, 0);
+		}
+	}
+}
+
+/* ----------------------------------------------------------------- themes */
+
+/*
+ * A theme sets up its palette and state in init() and draws one frame in
+ * step(): pixels on the cleared canvas, then compose(), then characters with
+ * overlay(). To stay light, as few cells as possible should change per frame.
+ */
+
+/* --- drift: bounces around and changes color at every edge --- */
+
+#define HUES  96
+
+static struct { int dx, dy, shift, flash; } drift;
+
+static void drift_init(void)
+{
+	for (int i = 0; i < HUES; i++) {
+		/* six sides of the color wheel: one channel full, one low */
+		static const uint8_t order[6][3] = {
+			{ 2, 1, 0 }, { 3, 2, 0 }, { 0, 2, 1 },
+			{ 0, 3, 2 }, { 1, 0, 2 }, { 2, 0, 3 },
+		};
+		int h = i * 6 * 256 / HUES, up = 70 + (h & 255) * 185 / 255;
+		int v[4] = { 70, up, 255, 325 - up };
+		const uint8_t *o = order[h >> 8];
+		palette[1 + i] = RGB(v[o[0]], v[o[1]], v[o[2]]);
+	}
+	palette[1 + HUES] = RGB(255, 255, 255);
+	move_text();
+	drift.dx = rnd(2) ? 1 : -1;
+	drift.dy = rnd(2) ? 1 : -1;
+	drift.shift = rnd(HUES);
+	drift.flash = 0;
+}
+
+/* Advance along one axis; returns 1 on a bounce. */
+static int bounce(int *pos, int *dir, int max, int step)
+{
+	if (max <= 0)
+		return 0;
+	*pos += *dir * step;
+	if (*pos > 0 && *pos < max)
+		return 0;
+	*pos = clamp(*pos, 0, max);
+	*dir = *pos ? -1 : 1;
+	return 1;
+}
+
+static void drift_step(void)
+{
+	int step = small_text ? 2 : 1, hits;
+
+	hits = bounce(&text_x, &drift.dx, cols - text_w, 1);
+	if (!small_text || tick % 2 == 0)
+		hits += bounce(&text_y, &drift.dy, height - text_h, step);
+	if (hits)
+		drift.shift = (drift.shift + HUES / 5) % HUES;
+	if (hits == 2)
+		drift.flash = fps * 2; /* right into the corner */
+	else if (drift.flash)
+		drift.flash--;
+
+	/* The colors stay put on the screen while the text moves over them, so
+	 * only the edges of the letters have to be redrawn. */
+	FOR_TEXT(x, y, p) {
+		int hue = (text_x + x + text_y + y) * (HUES / 6) /
+			  (cols + height) * 2;
+		canvas[p] = drift.flash ? 1 + HUES :
+					  1 + (hue + drift.shift) % HUES;
+	}
+	compose();
+}
+
+/* --- matrix: falling characters uncover the text --- */
+
+#define RAIN_LEVELS  4
+#define GLOW_LEVELS  6
+enum { RAIN = 1, RAIN_HEAD = RAIN + RAIN_LEVELS, GLOW };
+
+static struct drop {
+	int pos, speed; /* in 1/16 rows */
+	int len;
+	uint32_t seed;
+} drops[MAX_COLS];
+
+static void new_drop(struct drop *d, int wait)
+{
+	d->pos = -16 * (int)rnd(wait);
+	d->speed = 6 + rnd(10);
+	d->len = 5 + rnd(rows / 2 + 1);
+	d->seed = rnd(UINT32_MAX);
+}
+
+static void matrix_init(void)
+{
+	gradient(RAIN, RAIN_LEVELS, RGB(0, 60, 15), RGB(0, 150, 45));
+	palette[RAIN_HEAD] = RGB(190, 255, 200);
+	gradient(GLOW, GLOW_LEVELS, RGB(0, 215, 70), RGB(215, 255, 215));
+	memset(layer, 0, cols * rows); /* glow of the text, per cell */
+	center_text();
+	for (int x = 0; x < cols; x++)
+		new_drop(&drops[x], rows * 3);
+}
+
+static void matrix_step(void)
+{
+	if (time_to_move())
+		move_text();
+	if (time_to_move() || !tick)
+		/* make sure that the rain reaches all of the text soon */
+		for (int x = text_x; x < text_x + text_w; x++)
+			if (drops[x].pos < 0 || drops[x].pos >> 4 > text_y / 2)
+				new_drop(&drops[x], rows / 2 + 8);
+
+	for (int x = 0; x < cols; x++) {
+		struct drop *d = &drops[x];
+		int old = d->pos >> 4, head;
+		d->pos += d->speed;
+		head = d->pos >> 4;
+		if (head != old && head >= 0 && head < rows &&
+		    (on_text(x, head * 2) || on_text(x, head * 2 + 1)))
+			layer[head * cols + x] = GLOW_LEVELS + 1;
+		if (head - d->len > rows)
+			new_drop(d, rows * 3);
+	}
+
+	for (int y = 0; y < rows; y++) {
+		for (int x = 0; x < cols; x++) {
+			uint8_t *glow = &layer[y * cols + x];
+			int u, l;
+			if (!*glow)
+				continue;
+			u = on_text(x, y * 2);
+			l = on_text(x, y * 2 + 1);
+			/* fade to the lowest level, or out if the text left */
+			if (*glow > 1 || !(u | l))
+				--*glow;
+			if (u && *glow)
+				canvas[y * 2 * cols + x] = GLOW + *glow - 1;
+			if (l && *glow)
+				canvas[(y * 2 + 1) * cols + x] = GLOW + *glow - 1;
+		}
+	}
+	compose();
+
+	for (int x = 0; x < cols; x++) {
+		static const char set[] =
+			"0123456789ABCDEFGHJKLMNPRSTUVXYZ:=*+<>|-";
+		const struct drop *d = &drops[x];
+		int head = d->pos >> 4;
+		for (int i = 0, y = head; i < d->len && y >= 0; i++, y--)
+			if (y < rows)
+				overlay(x, y, set[hash(d->seed + y) %
+						  (sizeof(set) - 1)],
+					i ? RAIN + RAIN_LEVELS - 1 -
+					    i * RAIN_LEVELS / d->len : RAIN_HEAD);
+	}
+}
+
+/* --- snow: gathers on the letters, and falls off when the text moves --- */
+
+#define MAX_FLAKES  1200
+#define ICE_LEVELS  12
+enum { FLAKE = 1, PILE = FLAKE + 3, ICE };
+
+static struct flake { int16_t x; uint8_t kind; int y; } flakes[MAX_FLAKES];
+static int nflakes, falling;
+
+static void new_flake(struct flake *f, int y)
+{
+	f->x = rnd(cols);
+	f->y = y * 16;
+	f->kind = rnd(3);
+}
+
+static void snow_init(void)
+{
+	palette[FLAKE]     = RGB(70, 80, 105); /* far */
+	palette[FLAKE + 1] = RGB(140, 155, 185);
+	palette[FLAKE + 2] = RGB(235, 242, 255); /* near */
+	palette[PILE]      = RGB(235, 242, 255);
+	gradient(ICE, ICE_LEVELS, RGB(135, 215, 255), RGB(0, 95, 215));
+	memset(layer, 0, cols * height); /* snow that has settled */
+	center_text();
+	falling = 0;
+	nflakes = clamp(cols * height / 70, 4, MAX_FLAKES);
+	for (int i = 0; i < nflakes; i++)
+		new_flake(&flakes[i], rnd(height));
+}
+
+static int snow_solid(int x, int y)
+{
+	return y >= height || layer[y * cols + x] || on_text(x, y);
+}
+
+/* A flake reached (x,y), right above something solid. It stays there unless
+ * the snow is deep already. Returns 1 if it rolls to a side and falls on. */
+static int settle(int *x, int y)
+{
+	int depth = 0, side = *x + (rnd(2) ? 1 : -1);
+
+	while (y + 1 + depth < height && layer[(y + 1 + depth) * cols + *x])
+		depth++;
+	if (depth < clamp(text_scale, 2, 4)) {
+		layer[y * cols + *x] = 1;
+		return 0;
+	}
+	if (side < 0 || side >= cols || snow_solid(side, y) ||
+	    snow_solid(side, y + 1))
+		return 0; /* melts */
+	*x = side;
+	return 1;
+}
+
+static void snow_step(void)
+{
+	static const uint8_t speed[3] = { 5, 8, 13 }; /* 1/16 pixels */
+
+	if (time_to_move()) {
+		move_text();
+		FOR_TEXT(x, y, p)
+			layer[p] = 0;
+		falling = height;
+	}
+
+	/* The snow that lay on the old place comes down. */
+	if (falling) {
+		falling--;
+		for (int y = height - 2; y >= 0; y--)
+			for (int x = 0; x < cols; x++)
+				if (layer[y * cols + x] && !snow_solid(x, y + 1)) {
+					layer[y * cols + x] = 0;
+					layer[(y + 1) * cols + x] = 1;
+				}
+	}
+
+	/* The ground thaws slowly. */
+	if (tick % 2 == 0) {
+		int x = rnd(cols), y = height - 1;
+		while (y > 0 && layer[(y - 1) * cols + x])
+			y--;
+		layer[y * cols + x] = 0;
+	}
+
+	for (int i = 0; i < nflakes; i++) {
+		struct flake *f = &flakes[i];
+		int y = f->y >> 4, ny, nx = f->x;
+
+		f->y += speed[f->kind];
+		ny = f->y >> 4;
+		if (ny != y && !rnd(4))
+			nx = clamp(nx + (rnd(2) ? 1 : -1), 0, cols - 1);
+		if (f->kind == 0) { /* far away, passes behind everything */
+			f->x = nx;
+			if (ny >= height)
+				new_flake(f, 0);
+			else
+				canvas[ny * cols + nx] = FLAKE;
+			continue;
+		}
+		if (snow_solid(nx, ny))
+			nx = f->x;
+		if (ny != y && snow_solid(nx, ny)) {
+			if (snow_solid(nx, y) || !settle(&nx, y)) {
+				new_flake(f, 0);
+				continue;
+			}
+			ny = y;
+			f->y = y * 16 + 15;
+		}
+		f->x = nx;
+		canvas[ny * cols + nx] = FLAKE + f->kind;
+	}
+
+	for (int i = 0; i < cols * height; i++)
+		if (layer[i])
+			canvas[i] = PILE;
+	FOR_TEXT(x, y, p)
+		canvas[p] = ICE + y * ICE_LEVELS / text_h;
+	compose();
+}
+
+/* --- fire: the letters burn --- */
+
+#define HEAT_MAX    30
+#define FIRE_LEVELS 7
+#define COAL_LEVELS 8
+enum { FLAME = 1, COAL = FLAME + FIRE_LEVELS };
+
+static int ignite; /* frames until the text catches fire at its new place */
+
+static void fire_init(void)
+{
+	gradient(FLAME, 4, RGB(70, 10, 0), RGB(205, 50, 0));
+	gradient(FLAME + 3, 4, RGB(205, 50, 0), RGB(255, 160, 20));
+	gradient(COAL, COAL_LEVELS, RGB(255, 250, 200), RGB(255, 200, 60));
+	memset(layer, 0, cols * height); /* heat */
+	center_text();
+	ignite = 0;
+}
+
+static void fire_step(void)
+{
+	/* Large letters get coarser flames, q*q pixels, which take much less
+	 * data. Flames cool down over about `reach` of them. */
+	int q = text_scale < 3 ? 1 : 2, w = (cols + q - 1) / q, h = height / q;
+	int reach = clamp(text_scale * 5, 8, 20) / q, cool = HEAT_MAX * 32 / reach;
+	int x0 = 0, x1 = w, y0 = 0, y1 = h;
+
+	if (time_to_move()) {
+		move_text();
+		ignite = fps * 2;
+	}
+	if (ignite) {
+		ignite--; /* the old fire can be anywhere, so update it all */
+	} else {
+		x0 = clamp(text_x / q - reach, 0, w);
+		x1 = clamp((text_x + text_w) / q + reach, 0, w);
+		y0 = clamp(text_y / q - reach * 2, 0, h);
+		y1 = (text_y + text_h) / q;
+		FOR_TEXT(x, y, p)
+			layer[(text_y + y) / q * w + (text_x + x) / q] = HEAT_MAX;
+	}
+
+	for (int y = y0; y < y1; y++) {
+		for (int x = x0; x < x1; x++) {
+			uint32_t r = rnd(1u << 16);
+			int sx = x + (int)(r % 3) - 1, heat = 0;
+			if (y + 1 < h && sx >= 0 && sx < w)
+				heat = layer[(y + 1) * w + sx];
+			/* cool by 0 to 2 times the average, at random */
+			heat -= (cool * (int)(r >> 8) / 128 +
+				 (int)(r >> 3 & 31)) / 32;
+			layer[y * w + x] = heat < 0 ? 0 : heat;
+			if (heat <= 2)
+				continue;
+			heat = heat * FIRE_LEVELS / (HEAT_MAX + 1);
+			/* only smolder between the letters, to keep them legible */
+			if (heat > 1 && y * q >= text_y && !ignite)
+				heat = 1;
+			for (int i = y * q; i < (y + 1) * q; i++)
+				for (int k = x * q; k < (x + 1) * q && k < cols; k++)
+					canvas[i * cols + k] = FLAME + heat;
+		}
+	}
+	if (!ignite)
+		FOR_TEXT(x, y, p)
+			canvas[p] = COAL + y * COAL_LEVELS / text_h;
+	compose();
+}
+
+/* --- stars: a flight through space --- */
+
+#define STAR_LEVELS  6
+#define MAX_STARS    200
+#define DEPTH        1024
+#define GLINT        5
+#define HULL_LEVELS  8
+enum { STAR = 1, HULL = STAR + STAR_LEVELS, SHINE = HULL + HULL_LEVELS };
+
+static struct star { int x, y, z; } stars[MAX_STARS];
+static int nstars;
+
+static void new_star(struct star *s, int z)
+{
+	s->x = ((int)rnd(2 * DEPTH) - DEPTH) * cols;
+	s->y = ((int)rnd(2 * DEPTH) - DEPTH) * rows;
+	s->z = z;
+}
+
+static void stars_init(void)
+{
+	gradient(STAR, STAR_LEVELS, RGB(80, 80, 105), RGB(255, 255, 255));
+	gradient(HULL, HULL_LEVELS, RGB(175, 140, 255), RGB(60, 120, 255));
+	gradient(SHINE, GLINT, RGB(150, 170, 255), RGB(255, 255, 255));
+	center_text();
+	nstars = clamp(cols * rows / 32, 8, MAX_STARS);
+	for (int i = 0; i < nstars; i++)
+		new_star(&stars[i], 1 + rnd(DEPTH));
+}
+
+/* A diagonal highlight glides over the text every few seconds. Returns its
+ * strength at a pixel of the text, 0..GLINT. */
+static int glint(int x, int y)
+{
+	int pos = (int)(tick % (unsigned)(fps * 9)) * 2 * text_scale - text_h;
+	int d = abs(x - y - pos) / (text_scale + 1);
+	return d < GLINT ? GLINT - d : 0;
+}
+
+static void stars_step(void)
+{
+	if (time_to_move())
+		move_text();
+	FOR_TEXT(x, y, p) {
+		int g = glint(x, y);
+		canvas[p] = g ? SHINE + g - 1 : HULL + y * HULL_LEVELS / text_h;
+	}
+	compose();
+	for (int i = 0; i < nstars; i++) {
+		struct star *s = &stars[i];
+		int x, y, level;
+		s->z -= 10;
+		if (s->z <= 0)
+			new_star(s, DEPTH);
+		x = cols / 2 + s->x / s->z / 2;
+		y = rows / 2 + s->y / s->z / 2;
+		if (x < 0 || x >= cols || y < 0 || y >= rows) {
+			new_star(s, DEPTH);
+			continue;
+		}
+		level = clamp((DEPTH - s->z) * 9 / DEPTH, 0, STAR_LEVELS - 1);
+		overlay(x, y, level < 3 ? '.' : level < 5 ? '+' : '*',
+			STAR + level);
+	}
+}
+
+/* --- life: Conway's game of life grows out of the text --- */
+
+#define AGES  7
+enum { CELLS = 1, GHOST = CELLS + AGES, SEED };
+
+static int life_frame;
+
+static void life_init(void)
+{
+	gradient(CELLS, 3, RGB(190, 255, 235), RGB(0, 200, 190));
+	gradient(CELLS + 2, AGES - 2, RGB(0, 200, 190), RGB(85, 45, 150));
+	palette[GHOST] = RGB(50, 50, 62);
+	palette[SEED] = RGB(190, 255, 235);
+	center_text();
+	life_frame = 0;
+}
+
+/* Compute one generation in layer[], where a cell holds its age. The world
+ * wraps around at the edges. Returns the number of births and deaths. */
+static int life_next(void)
+{
+	int changed = 0;
+
+	for (int y = 0; y < height; y++) {
+		const uint8_t *a = layer + (y ? y - 1 : height - 1) * cols;
+		const uint8_t *b = layer + y * cols;
+		const uint8_t *c = layer + (y + 1 < height ? y + 1 : 0) * cols;
+		for (int x = 0; x < cols; x++) {
+			int l = x ? x - 1 : cols - 1, r = x + 1 < cols ? x + 1 : 0;
+			int n = !!a[l] + !!a[x] + !!a[r] + !!b[l] + !!b[r] +
+				!!c[l] + !!c[x] + !!c[r];
+			int age = b[x];
+			if (n == 3 || (n == 2 && age))
+				age = age < AGES ? age + 1 : AGES;
+			else
+				age = 0;
+			changed += !age != !b[x];
+			layer2[y * cols + x] = age;
+		}
+	}
+	memcpy(layer, layer2, cols * height);
+	return changed;
+}
+
+static void life_step(void)
+{
+	int show = fps * 5, run = fps * 35;
+
+	if (life_frame == 0) {
+		if (tick)
+			move_text();
+		memset(layer, 0, cols * height);
+		FOR_TEXT(x, y, p)
+			layer[p] = 1;
+	}
+	if (life_frame++ < show) {
+		FOR_TEXT(x, y, p)
+			canvas[p] = SEED;
+	} else {
+		int changed = life_next();
+		FOR_TEXT(x, y, p)
+			canvas[p] = GHOST;
+		for (int i = 0; i < cols * height; i++)
+			if (layer[i])
+				canvas[i] = CELLS + layer[i] - 1;
+		if (!changed || life_frame >= show + run)
+			life_frame = 0;
+	}
+	compose();
+}
+
+static const struct theme {
+	const char *name, *about;
+	int fps, percent; /* how much of the screen the text may fill */
+	void (*init)(void), (*step)(void);
+} themes[] = {
+	{ "drift",  "bounces around and changes color at every edge",
+	  10, 75, drift_init, drift_step },
+	{ "matrix", "falling characters uncover the text",
+	  10, 90, matrix_init, matrix_step },
+	{ "snow",   "snow gathers on the letters",
+	  8, 90, snow_init, snow_step },
+	{ "fire",   "the letters burn",
+	  8, 90, fire_init, fire_step },
+	{ "stars",  "a flight through space",
+	  10, 90, stars_init, stars_step },
+	{ "life",   "Conway's game of life grows out of the text",
+	  6, 90, life_init, life_step },
+};
+#define NTHEMES  ARRAY_LEN(themes)
+
+static int theme, fps_option;
+
+static void start_theme(void)
+{
+	const struct theme *t = &themes[theme];
+
+	fps = fps_option ? fps_option : t->fps;
+	tick = 0;
+	memset(palette, 0, sizeof(palette));
+	layout(t->percent);
+	t->init();
+	build_palette();
+}
+
+static void draw_frame(void)
+{
+	memset(canvas, 0, cols * height);
+	themes[theme].step();
+	tick++;
+}
+
+/* --------------------------------------------------------------- terminal */
+
+static void on_signal(int sig)
+{
+	if (sig == SIGWINCH)
+		resized = 1;
+	else
+		quit = 1;
+}
+
+static void get_size(void)
+{
+	struct winsize ws;
+
+	cols = 80;
+	rows = 24;
+	if (!ioctl(tty, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row) {
+		cols = clamp(ws.ws_col, 1, MAX_COLS);
+		rows = clamp(ws.ws_row, 1, MAX_ROWS);
+	}
+	height = rows * 2;
+}
+
+/* Start over, assuming nothing about what the terminal shows. */
+static void reset_screen(void)
+{
+	get_size();
+	memset(front, 0xff, (size_t)cols * rows * sizeof(*front));
+	pen_fg = pen_bg = -1;
+	start_theme();
+}
+
+static void queue(const char *s)
+{
+	out_len = out_pos = 0;
+	put_str(s);
+}
+
+static int enter_terminal(void)
+{
+	struct termios t;
+
+	/* A file description of our own: O_NONBLOCK must not leak to the shell
+	 * that shares stdin and stdout with us. */
+	tty = open("/dev/tty", O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+	if (tty < 0 || tcgetattr(tty, &saved_tio) < 0)
+		return -1;
+	t = saved_tio;
+	cfmakeraw(&t);
+	tcsetattr(tty, TCSANOW, &t);
+	queue("\033[?1049h\033[?25l\033[?7l\033[0m\033[2J");
+	return 0;
+}
+
+/* Wait until queued output is gone, but not forever. */
+static void drain(void)
+{
+	struct pollfd p = { .fd = tty, .events = POLLOUT };
+
+	send_output();
+	while (out_len && poll(&p, 1, 1000) > 0 &&
+	       !(p.revents & (POLLHUP | POLLERR)))
+		send_output();
+}
+
+static void leave_terminal(void)
+{
+	drain(); /* do not cut an escape sequence in half */
+	queue("\033[0m\033[2J\033[?7h\033[?25h\033[?1049l");
+	drain();
+	tcflush(tty, TCIFLUSH);
+	tcsetattr(tty, TCSANOW, &saved_tio);
+	close(tty);
+}
+
+/* Any key ends the program, except left and right, which switch themes. */
+static void read_keys(void)
+{
+	char b[64];
+	ssize_t n = read(tty, b, sizeof(b));
+
+	if (n < 0 && (errno == EAGAIN || errno == EINTR))
+		return;
+	if (n == 3 && b[0] == '\033' && (b[1] == '[' || b[1] == 'O') &&
+	    (b[2] == 'C' || b[2] == 'D')) {
+		theme = (theme + (b[2] == 'C' ? 1 : NTHEMES - 1)) % NTHEMES;
+		start_theme();
+		return;
+	}
+	quit = 1;
+}
+
+/* ------------------------------------------------------------ main program */
+
+static void run(int64_t duration, int64_t cycle)
+{
+	static const int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGWINCH };
+	struct sigaction sa = { .sa_handler = on_signal };
+	struct pollfd p = { .fd = tty };
+	sigset_t block, unblocked;
+	int64_t now = mono_us(), next = now, next_theme = now + cycle;
+	int64_t end = duration ? now + duration : INT64_MAX;
+
+	/* Signals are delivered only inside ppoll(), so none can be missed. */
+	sigemptyset(&block);
+	for (int i = 0; i < ARRAY_LEN(sigs); i++) {
+		sigaction(sigs[i], &sa, NULL);
+		sigaddset(&block, sigs[i]);
+	}
+	signal(SIGTSTP, SIG_IGN);
+	sigprocmask(SIG_BLOCK, &block, &unblocked);
+	for (int i = 0; i < ARRAY_LEN(sigs); i++)
+		sigdelset(&unblocked, sigs[i]);
+	prctl(PR_SET_TIMERSLACK, TIMER_SLACK, 0, 0, 0);
+
+	reset_screen();
+	while (!quit && now < end) {
+		struct timespec ts, *wait = NULL;
+		int64_t until;
+
+		if (!out_len && now >= next) {
+			if (resized) {
+				resized = 0;
+				reset_screen();
+			}
+			if (cycle && now >= next_theme) {
+				theme = (theme + 1) % NTHEMES;
+				start_theme();
+				next_theme = now + cycle;
+			}
+			draw_frame();
+			flush_frame();
+			send_output();
+			next += 1000000 / fps;
+			now = mono_us();
+			if (next <= now) /* late: skip frames, do not hurry */
+				next = now + 1000000 / fps;
+		}
+
+		/* With output pending, no frame is drawn until the terminal has
+		 * taken it, however long that is. */
+		until = out_len || next > end ? end : next;
+		if (until != INT64_MAX) {
+			int64_t us = until > now ? until - now : 0;
+			ts.tv_sec = us / 1000000;
+			ts.tv_nsec = us % 1000000 * 1000;
+			wait = &ts;
+		}
+		p.events = POLLIN | (out_len ? POLLOUT : 0);
+		p.revents = 0;
+		if (ppoll(&p, 1, wait, &unblocked) > 0) {
+			if (p.revents & POLLIN)
+				read_keys();
+			else if (p.revents & (POLLHUP | POLLERR | POLLNVAL))
+				quit = 1;
+			if (p.revents & POLLOUT)
+				send_output();
+		}
+		total_wakeups++;
+		now = mono_us();
+	}
+}
+
+/* Peak memory in KB. getrusage() would include the parent before exec(). */
+static long peak_memory(void)
+{
+	char line[128];
+	long kb = 0;
+	FILE *f = fopen("/proc/self/status", "r");
+
+	while (f && fgets(line, sizeof(line), f))
+		if (sscanf(line, "VmHWM: %ld", &kb) == 1)
+			break;
+	if (f)
+		fclose(f);
+	return kb;
+}
+
+static void print_stats(double seconds)
+{
+	struct rusage u;
+	double cpu;
+
+	getrusage(RUSAGE_SELF, &u);
+	cpu = (double)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) +
+	      (double)(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6;
+	printf("%s %dx%d: %.1f s, %.1f ms CPU (%.3f%%), %.1f wakeups/s, "
+	       "%.1f frames/s, %.2f KB/s, %ld KB memory\n",
+	       themes[theme].name, cols, rows, seconds, cpu * 1e3,
+	       cpu * 100 / seconds, (double)total_wakeups / seconds,
+	       (double)total_frames / seconds,
+	       (double)total_bytes / seconds / 1000, peak_memory());
+}
+
+static void usage(void)
+{
+	printf("Usage: dcsaver [options] [text...]\n"
+	       "Show the host name, or the given text, as a terminal screensaver.\n"
+	       "Any key ends it; left and right switch themes.\n\n"
+	       "  -t, --theme NAME     theme, or \"random\" (the default)\n"
+	       "  -c, --cycle MIN      switch to the next theme every MIN minutes\n"
+	       "  -f, --fps N          frames per second, 1-30 (default: 6-10 by theme);\n"
+	       "                       lower is slower and uses less power\n"
+	       "  -d, --duration SEC   end after SEC seconds\n"
+	       "  -s, --stats          print the resources used at the end\n"
+	       "      --color MODE     auto, true, 256, 16 or none (also: NO_COLOR)\n"
+	       "      --ascii          do not use block characters\n"
+	       "      --unicode        use block characters whatever the locale is\n"
+	       "  -h, --help           show this help\n"
+	       "  -V, --version        show the version\n\nThemes:\n");
+	for (int i = 0; i < NTHEMES; i++)
+		printf("  %-8s %s\n", themes[i].name, themes[i].about);
+}
+
+static int fail(const char *what, const char *arg)
+{
+	fprintf(stderr, "dcsaver: %s: %s\nTry 'dcsaver --help'.\n", what, arg);
+	return 2;
+}
+
+/* Parse a whole number in lo..hi; returns -1 if it is not one. */
+static int number(const char *s, int lo, int hi)
+{
+	char *e;
+	long v;
+
+	errno = 0;
+	v = strtol(s, &e, 10);
+	return errno || e == s || *e || v < lo || v > hi ? -1 : (int)v;
+}
+
+/* Append UTF-8 to the text. Anything but ASCII and Latin-1 becomes a question
+ * mark, so neither escape sequences nor wide characters get through. */
+static void add_text(const char *s)
+{
+	const unsigned char *p = (const unsigned char *)s;
+
+	while (*p && text_len < MAX_TEXT) {
+		uint32_t c = *p++;
+		int more = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
+		if (c >= 0x80) {
+			c = more ? c & (0x3f >> more) : 0;
+			for (; more && (*p & 0xc0) == 0x80; more--)
+				c = c << 6 | (*p++ & 0x3f);
+			if (more || c < 0xa0 || c > 0xff || c == 0xad)
+				c = '?';
+		} else if (c == '\t') {
+			c = ' ';
+		} else if ((c < ' ' && c != '\n') || c == 0x7f) {
+			c = '?';
+		}
+		text[text_len++] = c;
+	}
+}
+
+static void detect_terminal(void)
+{
+	const char *nc = getenv("NO_COLOR"), *ct = getenv("COLORTERM");
+	const char *term = getenv("TERM"), *loc = getenv("LC_ALL");
+
+	if (!term)
+		term = "";
+	if (color_mode == C_AUTO) {
+		if (nc && *nc)
+			color_mode = C_NONE;
+		else if (ct && (!strcmp(ct, "truecolor") || !strcmp(ct, "24bit")))
+			color_mode = C_TRUE;
+		else if (strstr(term, "256color") || strstr(term, "direct") ||
+			 strstr(term, "kitty") || strstr(term, "alacritty") ||
+			 strstr(term, "ghostty"))
+			color_mode = C_256;
+		else
+			color_mode = C_16;
+	}
+	if (utf8 < 0) {
+		/* setlocale() would load locale files just to tell us this */
+		if (!loc || !*loc)
+			loc = getenv("LC_CTYPE");
+		if (!loc || !*loc)
+			loc = getenv("LANG");
+		utf8 = loc && (strcasestr(loc, "utf-8") || strcasestr(loc, "utf8"));
+	}
+}
+
+int main(int argc, char **argv)
+{
+	enum { O_COLOR = 256, O_ASCII, O_UNICODE };
+	static const struct option opts[] = {
+		{ "theme",    required_argument, NULL, 't' },
+		{ "cycle",    required_argument, NULL, 'c' },
+		{ "fps",      required_argument, NULL, 'f' },
+		{ "duration", required_argument, NULL, 'd' },
+		{ "stats",    no_argument,       NULL, 's' },
+		{ "color",    required_argument, NULL, O_COLOR },
+		{ "ascii",    no_argument,       NULL, O_ASCII },
+		{ "unicode",  no_argument,       NULL, O_UNICODE },
+		{ "help",     no_argument,       NULL, 'h' },
+		{ "version",  no_argument,       NULL, 'V' },
+		{ NULL, 0, NULL, 0 }
+	};
+	/* in the order of color_mode */
+	static const char *const modes[] = { "auto", "none", "16", "256", "true" };
+	int duration = 0, cycle = 0, stats = 0, c, i;
+	int64_t start = mono_us();
+
+	rng ^= (uint32_t)start * 2654435761u ^ (uint32_t)getpid() << 8;
+	if (!rng)
+		rng = 1;
+	theme = -1;
+	while ((c = getopt_long(argc, argv, "t:c:f:d:shV", opts, NULL)) != -1) {
+		switch (c) {
+		case 't':
+			theme = -1;
+			if (!strcmp(optarg, "random"))
+				break;
+			for (i = 0; i < NTHEMES; i++)
+				if (!strcmp(optarg, themes[i].name))
+					theme = i;
+			if (theme < 0)
+				return fail("unknown theme", optarg);
+			break;
+		case 'c':
+			if ((cycle = number(optarg, 1, 1440)) < 0)
+				return fail("--cycle takes 1-1440 minutes", optarg);
+			break;
+		case 'f':
+			if ((fps_option = number(optarg, 1, 30)) < 0)
+				return fail("--fps takes 1-30", optarg);
+			break;
+		case 'd':
+			if ((duration = number(optarg, 1, 1000000000)) < 0)
+				return fail("--duration takes seconds", optarg);
+			break;
+		case 's':
+			stats = 1;
+			break;
+		case O_COLOR:
+			for (i = 0; i < ARRAY_LEN(modes); i++)
+				if (!strcmp(optarg, modes[i]))
+					break;
+			if (i == ARRAY_LEN(modes))
+				return fail("unknown color mode", optarg);
+			color_mode = i;
+			break;
+		case O_ASCII:
+		case O_UNICODE:
+			utf8 = c == O_UNICODE;
+			break;
+		case 'h':
+			usage();
+			return 0;
+		case 'V':
+			puts("dcsaver " VERSION);
+			return 0;
+		default:
+			fputs("Try 'dcsaver --help'.\n", stderr);
+			return 2;
+		}
+	}
+	for (i = optind; i < argc; i++) {
+		if (i > optind)
+			add_text(" ");
+		add_text(argv[i]);
+	}
+	for (i = 0; i < text_len && (text[i] == ' ' || text[i] == '\n' ||
+				     text[i] == 0xa0); i++)
+		;
+	if (i == text_len) { /* nothing to see */
+		char host[HOST_NAME_MAX + 1] = "";
+		gethostname(host, sizeof(host) - 1);
+		text_len = 0;
+		add_text(*host ? host : "localhost");
+	}
+	if (theme < 0)
+		theme = rnd(NTHEMES);
+
+	detect_terminal();
+	if (enter_terminal() < 0) {
+		fputs("dcsaver: needs a terminal; over SSH use: "
+		      "ssh -t host dcsaver\n", stderr);
+		return 1;
+	}
+	run((int64_t)duration * 1000000, (int64_t)cycle * 60000000);
+	leave_terminal();
+	if (stats)
+		print_stats((double)(mono_us() - start) / 1e6);
+	return 0;
+}
