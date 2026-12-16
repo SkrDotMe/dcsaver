@@ -25,6 +25,7 @@ to other Linux machines with the same processor architecture.
 dcsaver                             # host name, random theme
 dcsaver -t fire                     # choose a theme
 dcsaver -t snow "Back at 14:30"     # your own text
+dcsaver --only-clock                # large clock with the date below it
 dcsaver -c 10                       # next theme every 10 minutes
 dcsaver --no-user --no-date --no-clock   # only the large text
 ssh -t server dcsaver               # run it on another machine
@@ -49,6 +50,7 @@ ssh is needed when you start dcsaver directly, because it needs a terminal.
 | `-f`, `--fps N` | frames per second, 1-30; lower is slower and uses less power |
 | `-d`, `--duration SEC` | end after SEC seconds |
 | `-s`, `--stats` | print the resources used at the end |
+| `--only-clock` | show only the time, in large letters, and the date below it |
 | `--no-clock` | do not show the time |
 | `--no-date` | do not show the date |
 | `--no-user` | do not show the user name |

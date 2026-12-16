@@ -26,7 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION     "1.3.3"
+#define VERSION     "1.4.0"
 #define MAX_COLS    512
 #define MAX_ROWS    200
 #define MAX_CELLS   (MAX_COLS * MAX_ROWS)
@@ -68,6 +68,8 @@ static int text_len;
 static uint8_t mask[MAX_CELLS * 2];    /* the enlarged text, text_w per row */
 static int text_w, text_h, text_x, text_y, text_scale;
 static int small_text;                 /* does not fit: use plain characters */
+static int only_clock;                 /* the text is the time */
+static int text_changed;               /* in this frame; size and place stay */
 
 /* A line of plain characters below the text. */
 #define INFO_H      4                  /* pixels: an empty row and the line */
@@ -389,6 +391,12 @@ static void layout(int percent)
 	for (int i = 0; i < text_len; i++) {
 		if (text[i] != '\n')
 			width[i] = glyph(text[i], bits[i], &above, &below);
+		if (only_clock && text[i] >= '0' && text[i] <= '9') {
+			/* equally wide digits, so that the clock stays put */
+			for (int y = 0; y < CELL_ROWS; y++)
+				bits[i][y] <<= (GLYPH_COLS - width[i]) / 2;
+			width[i] = GLYPH_COLS;
+		}
 		adv[i] = width[i] + 1;
 	}
 	top = above ? 0 : 2;
@@ -901,7 +909,8 @@ static int update_clock(void)
 	time_t now = time(NULL);
 	struct tm tm;
 
-	if (!(info_wanted & (I_DATE | I_CLOCK)) || now / 60 == minute ||
+	if (!(only_clock || info_wanted & (I_DATE | I_CLOCK)) ||
+	    now / 60 == minute ||
 	    !localtime_r(&now, &tm))
 		return 0;
 	minute = now / 60;
@@ -938,13 +947,6 @@ static int update_cpu(void)
 	last_wall = now;
 	last_cpu = used;
 	return 1;
-}
-
-/* The width never changes here, so the layout stays valid. */
-static void update_info(void)
-{
-	if (update_clock() | update_cpu())
-		write_info(info_items);
 }
 
 /* Leave out items until the line fits in the width of the terminal. */
@@ -1095,6 +1097,14 @@ static void matrix_step(void)
 			if (drops[x].pos < 0 || drops[x].pos >> 4 > text_y / 2)
 				new_drop(&drops[x], rows / 2 + 8);
 
+	if (text_changed)
+		/* do not wait for the rain */
+		for (int y = 0; y < rows; y++)
+			for (int x = 0; x < cols; x++)
+				if (!layer[y * cols + x] &&
+				    (on_text(x, y * 2) || on_text(x, y * 2 + 1)))
+					layer[y * cols + x] = GLOW_LEVELS + 1;
+
 	for (int x = 0; x < cols; x++) {
 		struct drop *d = &drops[x];
 		int old = d->pos >> 4, head;
@@ -1200,14 +1210,15 @@ static void snow_step(void)
 {
 	static const uint8_t speed[3] = { 5, 8, 13 }; /* 1/16 pixels */
 
-	if (time_to_move()) {
+	if (time_to_move())
 		move_text();
+	if (time_to_move() || text_changed) {
 		FOR_TEXT(x, y, p)
 			layer[p] = 0;
 		falling = height;
 	}
 
-	/* The snow that lay on the old place comes down. */
+	/* The snow that lay on the old text comes down. */
 	if (falling) {
 		falling--;
 		for (int y = height - 2; y >= 0; y--)
@@ -1412,7 +1423,8 @@ static void life_init(void)
 {
 	gradient(CELLS, 3, RGB(190, 255, 235), RGB(0, 200, 190));
 	gradient(CELLS + 2, AGES - 2, RGB(0, 200, 190), RGB(85, 45, 150));
-	palette[GHOST] = RGB(50, 50, 62);
+	/* a clock has to be legible all the time */
+	palette[GHOST] = only_clock ? RGB(95, 95, 115) : RGB(50, 50, 62);
 	palette[SEED] = RGB(190, 255, 235);
 	palette[INFO_COLOR] = RGB(120, 140, 140);
 	center_text();
@@ -1450,9 +1462,9 @@ static void life_step(void)
 {
 	int show = fps * 5, run = fps * 35;
 
-	if (life_frame == 0) {
-		if (tick)
-			move_text();
+	if (life_frame == 0 && tick)
+		move_text();
+	if (life_frame == show) {
 		memset(layer, 0, cols * height);
 		FOR_TEXT(x, y, p)
 			layer[p] = 1;
@@ -1504,17 +1516,35 @@ static void start_theme(void)
 	full_blocks = 0;
 	memset(palette, 0, sizeof(palette));
 	fit_info();
+	if (only_clock)
+		text_len = add_text(text, 0, MAX_TEXT, hhmm);
+	text_changed = 0;
 	layout(t->percent);
 	measure_box();
 	t->init();
 	build_palette();
 }
 
+/* Keep the time and the CPU use current. Their width never changes, so
+ * everything stays in its place. */
+static void update_values(void)
+{
+	int minute = update_clock();
+
+	text_changed = minute && only_clock;
+	if (text_changed) {
+		text_len = add_text(text, 0, MAX_TEXT, hhmm);
+		layout(themes[theme].percent);
+	}
+	if (update_cpu() || minute)
+		write_info(info_items);
+}
+
 static void draw_frame(void)
 {
+	update_values();
 	memset(canvas, 0, cols * height);
 	themes[theme].step();
-	update_info();
 	draw_info();
 	tick++;
 }
@@ -1725,6 +1755,7 @@ static void usage(void)
 	       "                       lower is slower and uses less power\n"
 	       "  -d, --duration SEC   end after SEC seconds\n"
 	       "  -s, --stats          print the resources used at the end\n"
+	       "      --only-clock     show only the time, with the date below it\n"
 	       "      --no-clock       do not show the time below the text\n"
 	       "      --no-date        do not show the date below the text\n"
 	       "      --no-user        do not show the user name below the text\n"
@@ -1787,13 +1818,14 @@ static void detect_terminal(void)
 int main(int argc, char **argv)
 {
 	enum { O_COLOR = 256, O_ASCII, O_UNICODE, O_NO_CLOCK, O_NO_DATE,
-	       O_NO_USER, O_CPU };
+	       O_NO_USER, O_CPU, O_ONLY_CLOCK };
 	static const struct option opts[] = {
 		{ "theme",    required_argument, NULL, 't' },
 		{ "cycle",    required_argument, NULL, 'c' },
 		{ "fps",      required_argument, NULL, 'f' },
 		{ "duration", required_argument, NULL, 'd' },
 		{ "stats",    no_argument,       NULL, 's' },
+		{ "only-clock", no_argument,     NULL, O_ONLY_CLOCK },
 		{ "no-clock", no_argument,       NULL, O_NO_CLOCK },
 		{ "no-date",  no_argument,       NULL, O_NO_DATE },
 		{ "no-user",  no_argument,       NULL, O_NO_USER },
@@ -1841,6 +1873,9 @@ int main(int argc, char **argv)
 		case 's':
 			stats = 1;
 			break;
+		case O_ONLY_CLOCK:
+			only_clock = 1;
+			break;
 		case O_NO_CLOCK:
 			info_wanted &= ~I_CLOCK;
 			break;
@@ -1875,6 +1910,11 @@ int main(int argc, char **argv)
 			fputs("Try 'dcsaver --help'.\n", stderr);
 			return 2;
 		}
+	}
+	if (only_clock) {
+		if (optind < argc)
+			return fail("--only-clock takes no text", argv[optind]);
+		info_wanted &= ~(I_USER | I_CLOCK);
 	}
 	for (i = optind; i < argc; i++) {
 		if (i > optind)
