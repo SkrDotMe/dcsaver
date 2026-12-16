@@ -26,7 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION     "1.2.0"
+#define VERSION     "1.3.0"
 #define MAX_COLS    512
 #define MAX_ROWS    200
 #define MAX_CELLS   (MAX_COLS * MAX_ROWS)
@@ -69,13 +69,15 @@ static uint8_t mask[MAX_CELLS * 2];    /* the enlarged text, text_w per row */
 static int text_w, text_h, text_x, text_y, text_scale;
 static int small_text;                 /* does not fit: use plain characters */
 
-/* A line of plain characters below the text: user name, time, CPU use. */
+/* A line of plain characters below the text. */
 #define INFO_H      4                  /* pixels: an empty row and the line */
 #define INFO_COLOR  255                /* palette index, set by the themes */
-static int show_user = 1, show_clock = 1, show_cpu;
-static uint32_t info[MAX_USER + 24];
+enum { I_USER = 1, I_DATE = 2, I_CLOCK = 4, I_CPU = 8 };
+static int info_wanted = I_USER | I_DATE | I_CLOCK;
+static int info_items;                 /* those that fit in the width */
+static char user[256], date[16], hhmm[8], cpu_use[16] = "-.--%";
+static uint32_t info[MAX_USER + 48];
 static int info_len, info_shown;       /* not shown if there is no room */
-static int clock_at, cpu_at;           /* where the numbers are in info[] */
 
 /* The text and the line below it, which move together. */
 static int box_x, box_y, box_w, box_h;
@@ -381,7 +383,7 @@ static void layout(int percent)
 	struct line ln[MAX_LINES], best[MAX_LINES] = { 0 };
 	int above = 0, below = 0, top, line_h, w1 = 0, n = 0, s = 0;
 	int max_w = cols * percent / 100, max_h = height * percent / 100;
-	int reserve = info_len && info_len <= cols ? INFO_H : 0;
+	int reserve = info_len ? INFO_H : 0;
 
 	for (int i = 0; i < text_len; i++) {
 		if (text[i] != '\n')
@@ -418,7 +420,7 @@ again:
 
 	small_text = !s;
 	text_scale = s ? s : 1;
-	info_shown = reserve || (small_text && info_len && info_len <= cols &&
+	info_shown = reserve || (small_text && info_len &&
 				 height >= 2 + INFO_H);
 	if (small_text) {
 		text_w = text_len < cols ? text_len : cols;
@@ -779,7 +781,149 @@ static void compose(void)
 	}
 }
 
-/* Write the line below the text over whatever the theme drew there. */
+/* ------------------------------------------------------- the line of info */
+
+/* Decode UTF-8 from s and append it to to[]. Anything but ASCII and Latin-1
+ * becomes a question mark, so neither escape sequences nor wide characters get
+ * through. Returns the new length. */
+static int add_text(uint32_t *to, int len, int max, const char *s)
+{
+	const unsigned char *p = (const unsigned char *)s;
+
+	while (*p && len < max) {
+		uint32_t c = *p++;
+		int more = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
+		if (c >= 0x80) {
+			c = more ? c & (0x3f >> more) : 0;
+			for (; more && (*p & 0xc0) == 0x80; more--)
+				c = c << 6 | (*p++ & 0x3f);
+			if (more || c < 0xa0 || c > 0xff || c == 0xad)
+				c = '?';
+		} else if (c == '\t') {
+			c = ' ';
+		} else if ((c < ' ' && c != '\n') || c == 0x7f) {
+			c = '?';
+		}
+		to[len++] = c;
+	}
+	return len;
+}
+
+/*
+ * The name of the user we run as. Reading /etc/passwd ourselves keeps the name
+ * service libraries out of the process, and out of static builds. Users from
+ * elsewhere, such as LDAP, are looked up in the environment.
+ */
+static void find_user(void)
+{
+	const char *env = getenv("LOGNAME");
+	char line[1024], name[sizeof(line)] = "";
+	FILE *f = fopen("/etc/passwd", "re");
+
+	if (!env || !*env)
+		env = getenv("USER");
+	while (f && fgets(line, sizeof(line), f)) {
+		char *pw = strchr(line, ':'), *uid, *end;
+		unsigned long id;
+		if (!pw || !(uid = strchr(pw + 1, ':')))
+			continue;
+		*pw = '\0';
+		id = strtoul(++uid, &end, 10);
+		if (end == uid || *end != ':' || id != geteuid())
+			continue;
+		if (!*name || (env && !strcmp(line, env)))
+			snprintf(name, sizeof(name), "%s", line);
+	}
+	if (f)
+		fclose(f);
+	snprintf(user, sizeof(user), "%.255s", *name ? name : env ? env : "");
+}
+
+/* Put the given items into info[]. */
+static void write_info(int items)
+{
+	const struct { int item; const char *label, *value; } all[] = {
+		{ I_USER, "", user }, { I_DATE, "", date },
+		{ I_CLOCK, "", hhmm }, { I_CPU, "cpu ", cpu_use },
+	};
+
+	info_len = 0;
+	for (int i = 0; i < ARRAY_LEN(all); i++) {
+		int max = all[i].item == I_USER ? MAX_USER : ARRAY_LEN(info);
+		if (!(items & all[i].item) || !*all[i].value)
+			continue;
+		if (info_len)
+			info_len = add_text(info, info_len, max, "  ");
+		info_len = add_text(info, info_len, max, all[i].label);
+		info_len = add_text(info, info_len, max, all[i].value);
+	}
+	info_items = items;
+}
+
+static int update_clock(void)
+{
+	static time_t minute = -1;
+	time_t now = time(NULL);
+	struct tm tm;
+
+	if (!(info_wanted & (I_DATE | I_CLOCK)) || now / 60 == minute ||
+	    !localtime_r(&now, &tm))
+		return 0;
+	minute = now / 60;
+	strftime(date, sizeof(date), "%a %d %b", &tm);
+	strftime(hhmm, sizeof(hhmm), "%H:%M", &tm);
+	return 1;
+}
+
+/* Measure the CPU use of this process since the last update, as a percentage
+ * of one core, kernel time included. */
+static int update_cpu(void)
+{
+	static int64_t last_wall, last_cpu, next;
+	struct timespec ts;
+	int64_t now, used;
+
+	if (!(info_wanted & I_CPU) || (now = mono_us()) < next)
+		return 0;
+	clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+	used = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+	if (last_wall) {
+		/* in 1/100 percent; ns per us is 1/1000 */
+		int64_t v = (used - last_cpu) * 10 / (now - last_wall);
+		int c = v < 0 ? 0 : v > 9999 ? 9999 : (int)v;
+		if (c < 1000)
+			snprintf(cpu_use, sizeof(cpu_use), "%d.%02d%%",
+				 c / 100, c % 100);
+		else /* as wide as the others */
+			snprintf(cpu_use, sizeof(cpu_use), "%d.%d%%",
+				 c / 100, c / 10 % 10);
+	}
+	/* the first number comes soon, without the work of starting up */
+	next = now + (last_wall ? CPU_PERIOD * 1000000 : 1000000);
+	last_wall = now;
+	last_cpu = used;
+	return 1;
+}
+
+/* The width never changes here, so the layout stays valid. */
+static void update_info(void)
+{
+	if (update_clock() | update_cpu())
+		write_info(info_items);
+}
+
+/* Leave out items until the line fits in the width of the terminal. */
+static void fit_info(void)
+{
+	static const int order[] = { I_DATE, I_USER, I_CPU, I_CLOCK };
+
+	update_clock();
+	write_info(info_wanted);
+	for (int i = 0; i < ARRAY_LEN(order) && info_len > cols; i++)
+		write_info(info_items & ~order[i]);
+}
+
+/* Write the line over whatever the theme drew there. */
 static void draw_info(void)
 {
 	uint32_t *c;
@@ -789,60 +933,9 @@ static void draw_info(void)
 	c = back + ((text_y + text_h + 1) / 2 + 1) * cols +
 	    box_x + (box_w - info_len) / 2;
 	for (int i = 0; i < info_len; i++)
-		c[i] = info[i] == ' ' ? BLANK :
+		c[i] = info[i] == ' ' || info[i] == '\n' ? BLANK :
 		       CELL(utf8 || info[i] < 0x80 ? info[i] : '?',
 			    canon[INFO_COLOR], 0);
-}
-
-static void update_clock(void)
-{
-	static time_t minute = -1;
-	time_t now = time(NULL);
-	struct tm tm;
-
-	if (!show_clock || now / 60 == minute || !localtime_r(&now, &tm))
-		return;
-	minute = now / 60;
-	info[clock_at]     = '0' + tm.tm_hour / 10;
-	info[clock_at + 1] = '0' + tm.tm_hour % 10;
-	info[clock_at + 2] = ':';
-	info[clock_at + 3] = '0' + tm.tm_min / 10;
-	info[clock_at + 4] = '0' + tm.tm_min % 10;
-}
-
-/* The CPU use of this process since the last update, as a percentage of one
- * core, kernel time included. */
-static void update_cpu(void)
-{
-	static int64_t last_wall, last_cpu, next;
-	struct timespec ts;
-	int64_t now, used;
-	int v;
-
-	if (!show_cpu || (now = mono_us()) < next)
-		return;
-	clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
-	used = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
-	if (last_wall) {
-		/* in 1/100 percent; ns per us is 1/1000 */
-		v = (int)((used - last_cpu) * 10 / (now - last_wall));
-		v = clamp(v, 0, 9999);
-		if (v < 1000) { /* 0.07 */
-			info[cpu_at]     = '0' + v / 100;
-			info[cpu_at + 1] = '.';
-			info[cpu_at + 2] = '0' + v / 10 % 10;
-			info[cpu_at + 3] = '0' + v % 10;
-		} else {        /* 12.3 */
-			info[cpu_at]     = '0' + v / 1000;
-			info[cpu_at + 1] = '0' + v / 100 % 10;
-			info[cpu_at + 2] = '.';
-			info[cpu_at + 3] = '0' + v / 10 % 10;
-		}
-	}
-	/* the first number comes soon, without the work of starting up */
-	next = now + (last_wall ? CPU_PERIOD * 1000000 : 1000000);
-	last_wall = now;
-	last_cpu = used;
 }
 
 /* ----------------------------------------------------------------- themes */
@@ -1369,6 +1462,7 @@ static void start_theme(void)
 	fps = fps_option ? fps_option : t->fps;
 	tick = 0;
 	memset(palette, 0, sizeof(palette));
+	fit_info();
 	layout(t->percent);
 	measure_box();
 	t->init();
@@ -1379,8 +1473,7 @@ static void draw_frame(void)
 {
 	memset(canvas, 0, cols * height);
 	themes[theme].step();
-	update_clock();
-	update_cpu();
+	update_info();
 	draw_info();
 	tick++;
 }
@@ -1583,7 +1676,7 @@ static void usage(void)
 {
 	printf("Usage: dcsaver [options] [text...]\n"
 	       "Show the host name, or the given text, as a terminal screensaver, with the\n"
-	       "user name and the time below it.\n"
+	       "user name, the date and the time below it.\n"
 	       "Any key ends it; left and right switch themes.\n\n"
 	       "  -t, --theme NAME     theme, or \"random\" (the default)\n"
 	       "  -c, --cycle MIN      switch to the next theme every MIN minutes\n"
@@ -1592,6 +1685,7 @@ static void usage(void)
 	       "  -d, --duration SEC   end after SEC seconds\n"
 	       "  -s, --stats          print the resources used at the end\n"
 	       "      --no-clock       do not show the time below the text\n"
+	       "      --no-date        do not show the date below the text\n"
 	       "      --no-user        do not show the user name below the text\n"
 	       "      --cpu            show the CPU use of dcsaver below the text\n"
 	       "      --color MODE     auto, true, 256, 16 or none (also: NO_COLOR)\n"
@@ -1618,91 +1712,6 @@ static int number(const char *s, int lo, int hi)
 	errno = 0;
 	v = strtol(s, &e, 10);
 	return errno || e == s || *e || v < lo || v > hi ? -1 : (int)v;
-}
-
-/* Decode UTF-8 from s and append it to to[]. Anything but ASCII and Latin-1
- * becomes a question mark, so neither escape sequences nor wide characters get
- * through. Returns the new length. */
-static int add_text(uint32_t *to, int len, int max, const char *s)
-{
-	const unsigned char *p = (const unsigned char *)s;
-
-	while (*p && len < max) {
-		uint32_t c = *p++;
-		int more = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
-		if (c >= 0x80) {
-			c = more ? c & (0x3f >> more) : 0;
-			for (; more && (*p & 0xc0) == 0x80; more--)
-				c = c << 6 | (*p++ & 0x3f);
-			if (more || c < 0xa0 || c > 0xff || c == 0xad)
-				c = '?';
-		} else if (c == '\t') {
-			c = ' ';
-		} else if ((c < ' ' && c != '\n') || c == 0x7f) {
-			c = '?';
-		}
-		to[len++] = c;
-	}
-	return len;
-}
-
-/*
- * The name of the user we run as. Reading /etc/passwd ourselves keeps the name
- * service libraries out of the process, and out of static builds. Users from
- * elsewhere, such as LDAP, are looked up in the environment.
- */
-static const char *user_name(void)
-{
-	static char name[1024];
-	const char *env = getenv("LOGNAME");
-	char line[1024];
-	FILE *f = fopen("/etc/passwd", "re");
-
-	if (!env || !*env)
-		env = getenv("USER");
-	while (f && fgets(line, sizeof(line), f)) {
-		char *pw = strchr(line, ':'), *uid, *end;
-		unsigned long id;
-		if (!pw || !(uid = strchr(pw + 1, ':')))
-			continue;
-		*pw = '\0';
-		id = strtoul(++uid, &end, 10);
-		if (end == uid || *end != ':' || id != geteuid())
-			continue;
-		if (!*name || (env && !strcmp(line, env)))
-			snprintf(name, sizeof(name), "%s", line);
-	}
-	if (f)
-		fclose(f);
-	return *name ? name : env ? env : "";
-}
-
-/* Start another item in info[]. Returns where its value goes. */
-static int add_label(const char *label)
-{
-	if (info_len)
-		info_len = add_text(info, info_len, ARRAY_LEN(info), "  ");
-	info_len = add_text(info, info_len, ARRAY_LEN(info), label);
-	return info_len;
-}
-
-static void init_info(void)
-{
-	if (show_user)
-		info_len = add_text(info, 0, MAX_USER, user_name());
-	for (int i = 0; i < info_len; i++)
-		if (info[i] == '\n')
-			info[i] = '?';
-	if (show_clock) {
-		clock_at = add_label("");
-		info_len += 5;
-		tzset();
-		update_clock();
-	}
-	if (show_cpu) {
-		cpu_at = add_label("cpu ");
-		info_len = add_text(info, info_len, ARRAY_LEN(info), "-.--%");
-	}
 }
 
 static void detect_terminal(void)
@@ -1736,8 +1745,8 @@ static void detect_terminal(void)
 
 int main(int argc, char **argv)
 {
-	enum { O_COLOR = 256, O_ASCII, O_UNICODE, O_NO_CLOCK, O_NO_USER,
-	       O_CPU };
+	enum { O_COLOR = 256, O_ASCII, O_UNICODE, O_NO_CLOCK, O_NO_DATE,
+	       O_NO_USER, O_CPU };
 	static const struct option opts[] = {
 		{ "theme",    required_argument, NULL, 't' },
 		{ "cycle",    required_argument, NULL, 'c' },
@@ -1745,6 +1754,7 @@ int main(int argc, char **argv)
 		{ "duration", required_argument, NULL, 'd' },
 		{ "stats",    no_argument,       NULL, 's' },
 		{ "no-clock", no_argument,       NULL, O_NO_CLOCK },
+		{ "no-date",  no_argument,       NULL, O_NO_DATE },
 		{ "no-user",  no_argument,       NULL, O_NO_USER },
 		{ "cpu",      no_argument,       NULL, O_CPU },
 		{ "color",    required_argument, NULL, O_COLOR },
@@ -1791,13 +1801,16 @@ int main(int argc, char **argv)
 			stats = 1;
 			break;
 		case O_NO_CLOCK:
-			show_clock = 0;
+			info_wanted &= ~I_CLOCK;
+			break;
+		case O_NO_DATE:
+			info_wanted &= ~I_DATE;
 			break;
 		case O_NO_USER:
-			show_user = 0;
+			info_wanted &= ~I_USER;
 			break;
 		case O_CPU:
-			show_cpu = 1;
+			info_wanted |= I_CPU;
 			break;
 		case O_COLOR:
 			for (i = 0; i < ARRAY_LEN(modes); i++)
@@ -1838,7 +1851,9 @@ int main(int argc, char **argv)
 	if (theme < 0)
 		theme = rnd(NTHEMES);
 
-	init_info();
+	if (info_wanted & I_USER)
+		find_user();
+	tzset();
 	detect_terminal();
 	if (enter_terminal() < 0) {
 		fputs("dcsaver: needs a terminal; over SSH use: "
