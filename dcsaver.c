@@ -26,7 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION     "1.3.0"
+#define VERSION     "1.3.1"
 #define MAX_COLS    512
 #define MAX_ROWS    200
 #define MAX_CELLS   (MAX_COLS * MAX_ROWS)
@@ -84,6 +84,7 @@ static int box_x, box_y, box_w, box_h;
 
 static enum { C_AUTO, C_NONE, C_16, C_256, C_TRUE } color_mode;
 static int utf8 = -1;
+static int full_blocks;                /* see solid_cell() */
 static uint32_t rng = 2463534242u;
 static unsigned tick;                  /* frames since the theme started */
 static int fps;
@@ -540,6 +541,13 @@ static void gradient(int first, int n, struct rgb a, struct rgb b)
 					 a.b + (b.b - a.b) * i / d);
 }
 
+/* The colors of the text from top to bottom. 16 colors are too few for a blend:
+ * only the tallest letters would reach the uppermost color. */
+static void text_gradient(int first, int n, struct rgb a, struct rgb b)
+{
+	gradient(first, n, color_mode == C_16 ? b : a, b);
+}
+
 static int distance(struct rgb a, struct rgb b)
 {
 	int r = a.r - b.r, g = a.g - b.g, bl = a.b - b.b;
@@ -565,11 +573,19 @@ static int nearest256(struct rgb c)
 	return 16 + 36 * r + 6 * g + b;
 }
 
+/* The closest of the 16 standard colors, but never black. Pale colors would
+ * often come out as gray, so gray is only for colors that are nearly gray. */
 static int nearest16(struct rgb c)
 {
-	int best = 1;
+	int max = c.r > c.g ? c.r : c.g, min = c.r < c.g ? c.r : c.g, best = 1;
+	int colorful;
+
+	max = c.b > max ? c.b : max;
+	min = c.b < min ? c.b : min;
+	colorful = max - min >= 60;
 	for (int i = 2; i < 16; i++)
-		if (distance(c, ansi16[i]) < distance(c, ansi16[best]))
+		if (!(colorful && (i == 7 || i == 8)) &&
+		    distance(c, ansi16[i]) < distance(c, ansi16[best]))
 			best = i;
 	return best;
 }
@@ -741,11 +757,32 @@ static inline void overlay(int cx, int cy, uint32_t ch, int color)
 		*c = CELL(ch, canon[color], 0);
 }
 
+/* A cell that is filled with one color. Some fonts leave seams between full
+ * blocks, so a colored space is better, but a theme can ask for blocks. */
+static uint32_t solid_cell(int color)
+{
+	if ((color_mode == C_256 || color_mode == C_TRUE) && !full_blocks)
+		return CELL(' ', 0, color);
+	return CELL(utf8 ? CH_FULL : '#', color, 0);
+}
+
+/* A cell with two colors. */
+static uint32_t split_cell(int upper, int lower)
+{
+	if (!utf8 || color_mode == C_NONE)
+		return solid_cell(upper);
+	if (color_mode == C_16 && ansi[lower] >= 8) {
+		/* Not every terminal has bright backgrounds, and tmux and
+		 * screen may replace them with dark ones. */
+		return ansi[upper] >= 8 ? solid_cell(upper) :
+					  CELL(CH_LOWER, lower, upper);
+	}
+	return CELL(CH_UPPER, upper, lower);
+}
+
 /* Convert the canvas into cells. */
 static void compose(void)
 {
-	int plain = !utf8 || color_mode == C_NONE;
-
 	for (int y = 0; y < rows; y++) {
 		const uint8_t *up = canvas + y * 2 * cols, *lo = up + cols;
 		uint32_t *c = back + y * cols;
@@ -757,16 +794,14 @@ static void compose(void)
 			}
 			u = canon[up[x]];
 			l = canon[lo[x]];
-			if (u && l && (u == l || plain))
-				c[x] = utf8 ? CELL(CH_FULL, u, 0) :
-				       color_mode == C_NONE ? CELL('#', u, 0) :
-				       CELL(' ', 0, u);
+			if (u == l)
+				c[x] = solid_cell(u);
 			else if (!l)
 				c[x] = CELL(utf8 ? CH_UPPER : '"', u, 0);
 			else if (!u)
 				c[x] = CELL(utf8 ? CH_LOWER : '_', l, 0);
 			else
-				c[x] = CELL(CH_UPPER, u, l);
+				c[x] = split_cell(u, l);
 		}
 	}
 	if (small_text) {
@@ -972,6 +1007,9 @@ static void drift_init(void)
 	drift.dy = rnd(2) ? 1 : -1;
 	drift.shift = rnd(HUES);
 	drift.flash = 0;
+	/* blocks share the background of the empty cells around the letters,
+	 * which saves a third of the data when all edges move */
+	full_blocks = utf8;
 }
 
 /* Advance along one axis; returns 1 on a bounce. */
@@ -1122,7 +1160,7 @@ static void snow_init(void)
 	palette[FLAKE + 1] = RGB(140, 155, 185);
 	palette[FLAKE + 2] = RGB(235, 242, 255); /* near */
 	palette[PILE]      = RGB(235, 242, 255);
-	gradient(ICE, ICE_LEVELS, RGB(135, 215, 255), RGB(0, 95, 215));
+	text_gradient(ICE, ICE_LEVELS, RGB(135, 215, 255), RGB(0, 95, 215));
 	palette[INFO_COLOR] = RGB(135, 175, 215);
 	memset(layer, 0, cols * height); /* snow that has settled */
 	center_text();
@@ -1237,7 +1275,7 @@ static void fire_init(void)
 {
 	gradient(FLAME, 4, RGB(70, 10, 0), RGB(205, 50, 0));
 	gradient(FLAME + 3, 4, RGB(205, 50, 0), RGB(255, 160, 20));
-	gradient(COAL, COAL_LEVELS, RGB(255, 250, 200), RGB(255, 200, 60));
+	text_gradient(COAL, COAL_LEVELS, RGB(255, 250, 200), RGB(255, 200, 60));
 	palette[INFO_COLOR] = RGB(215, 135, 60);
 	memset(layer, 0, cols * height); /* heat */
 	center_text();
@@ -1316,7 +1354,7 @@ static void new_star(struct star *s, int z)
 static void stars_init(void)
 {
 	gradient(STAR, STAR_LEVELS, RGB(80, 80, 105), RGB(255, 255, 255));
-	gradient(HULL, HULL_LEVELS, RGB(175, 140, 255), RGB(60, 120, 255));
+	text_gradient(HULL, HULL_LEVELS, RGB(175, 140, 255), RGB(60, 120, 255));
 	gradient(SHINE, GLINT, RGB(150, 170, 255), RGB(255, 255, 255));
 	palette[INFO_COLOR] = RGB(135, 135, 215);
 	center_text();
@@ -1461,6 +1499,7 @@ static void start_theme(void)
 
 	fps = fps_option ? fps_option : t->fps;
 	tick = 0;
+	full_blocks = 0;
 	memset(palette, 0, sizeof(palette));
 	fit_info();
 	layout(t->percent);
