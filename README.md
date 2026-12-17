@@ -5,7 +5,13 @@ host name, or any text you give it, in large letters with six animated themes,
 and the user name, the date and the time below it. It works well over SSH and
 needs nothing but libc.
 
-![The six themes](preview.png)
+| | |
+|---|---|
+| ![The fire theme](screenshots/fire.png) | ![The matrix theme](screenshots/matrix.png) |
+| ![The snow theme](screenshots/snow.png) | ![A large clock with the date below it](screenshots/only-clock.png) |
+
+Screenshots from Windows Terminal: `fire`, `matrix`, `snow`, and `stars` with
+`--only-clock`.
 
 ## Build
 
@@ -42,6 +48,8 @@ ssh is needed when you start dcsaver directly, because it needs a terminal.
 | `fire` | the letters burn |
 | `stars` | a flight through space |
 | `life` | Conway's game of life grows out of the text |
+
+![Rendered overview of the six themes](preview.png)
 
 | Option | |
 |---|---|
