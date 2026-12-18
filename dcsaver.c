@@ -28,7 +28,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION     "1.5.0"
+#define VERSION     "1.6.0"
 #define MAX_COLS    512
 #define MAX_ROWS    200
 #define MAX_CELLS   (MAX_COLS * MAX_ROWS)
@@ -42,7 +42,7 @@
 #define TIMER_SLACK 20000000 /* ns, lets the kernel merge our wakeups */
 #define MOVE_PERIOD 60    /* s between moves of the text, against burn-in */
 #define PROMPT_TIME 15    /* s until an unfinished password is forgotten */
-#define RETRY_TIME  2     /* s to wait after a wrong password */
+#define MAX_FAILED  20    /* failed attempts whose times are remembered */
 
 #define ARRAY_LEN(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
@@ -997,12 +997,18 @@ static const char *const checkers[] = {
 };
 enum { WRONG_PASSWORD = 7, NO_ACCESS = 9, UNKNOWN_USER = 10 }; /* as in PAM */
 
+/* Seconds to wait after the first wrong password, the second and so on. The
+ * last one is for all that follow. */
+static const uint8_t cooldown[] = { 2, 2, 5, 10, 20, 40, 60 };
+
 static int locked;                     /* only the password ends the program */
 static const char *checker;
 static char secret[256];               /* what has been typed */
 static int secret_len;
 static const char *lock_error;         /* shown until retry_at */
 static int64_t prompt_until, retry_at;
+static time_t failed_at[MAX_FAILED];   /* the latest ones, as a ring */
+static unsigned failed;                /* all of them */
 
 /* Run a program with the given input. Returns its exit status, or -1. */
 static int run_helper(const char *const argv[], const char *in, size_t in_len,
@@ -1128,10 +1134,34 @@ static void check_secret(void)
 		quit = 1;
 		return;
 	}
+	failed_at[failed++ % MAX_FAILED] = time(NULL);
 	lock_error = result == WRONG_PASSWORD ? "Wrong password" :
 		     "Cannot check the password";
-	retry_at = mono_us() + RETRY_TIME * 1000000;
-	prompt_until = retry_at;
+	retry_at = mono_us() + (int64_t)1000000 *
+		   cooldown[failed < ARRAY_LEN(cooldown) ? failed - 1 :
+			    ARRAY_LEN(cooldown) - 1];
+	prompt_until = retry_at + PROMPT_TIME * 1000000;
+}
+
+/* Tell about the failed attempts, once the terminal is back to normal. */
+static void report_failed(void)
+{
+	unsigned i = failed > MAX_FAILED ? failed - MAX_FAILED : 0;
+
+	if (!failed) {
+		puts("dcsaver: no failed attempts to unlock");
+		return;
+	}
+	printf("dcsaver: %u failed attempt%s to unlock%s\n", failed,
+	       failed == 1 ? "" : "s", i ? ", the latest:" : ":");
+	for (; i < failed; i++) {
+		char when[32] = "?";
+		struct tm tm;
+
+		if (localtime_r(&failed_at[i % MAX_FAILED], &tm))
+			strftime(when, sizeof(when), "%a %d %b  %H:%M:%S", &tm);
+		printf("  %s\n", when);
+	}
 }
 
 static void type_secret(const char *b, ssize_t n)
@@ -1141,7 +1171,6 @@ static void type_secret(const char *b, ssize_t n)
 
 	if (now < retry_at)
 		return;
-	lock_error = NULL;
 	prompt_until = now + PROMPT_TIME * 1000000;
 	if (*b == '\033') { /* Esc, or a key that has no character */
 		if (n == 1)
@@ -1172,19 +1201,23 @@ static void draw_prompt(void)
 {
 	char line[64];
 	int len, stars = 0, x, y = rows - 1 - (rows > 6);
+	int64_t now = mono_us();
 
 	if (!prompt_until)
 		return;
-	if (mono_us() >= prompt_until) {
+	if (now >= prompt_until) {
 		prompt_until = 0;
 		forget_secret();
 		return;
 	}
 	for (int i = 0; i < secret_len; i++)
 		stars += (secret[i] & 0xc0) != 0x80;
-	len = snprintf(line, sizeof(line), " %s%.*s ",
-		       lock_error ? lock_error : "Password: ",
-		       lock_error ? 0 : stars, "********************************");
+	if (now < retry_at)
+		len = snprintf(line, sizeof(line), " %s, wait %d s ", lock_error,
+			       (int)((retry_at - now + 999999) / 1000000));
+	else
+		len = snprintf(line, sizeof(line), " Password: %.*s ", stars,
+			       "********************************");
 	x = clamp((cols - len) / 2, 0, cols);
 	for (int i = len > cols ? len - cols : 0; i < len; i++, x++)
 		back[y * cols + x] = line[i] == ' ' ? BLANK :
@@ -2181,6 +2214,8 @@ int main(int argc, char **argv)
 	}
 	run((int64_t)duration * 1000000, (int64_t)cycle * 60000000);
 	leave_terminal();
+	if (locked)
+		report_failed();
 	if (stats)
 		print_stats((double)(mono_us() - start) / 1e6);
 	return 0;
