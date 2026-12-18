@@ -32,12 +32,13 @@ dcsaver                             # host name, random theme
 dcsaver -t fire                     # choose a theme
 dcsaver -t snow "Back at 14:30"     # your own text
 dcsaver --only-clock                # large clock with the date below it
+dcsaver --lock                      # ends only with your password
 dcsaver -c 10                       # next theme every 10 minutes
 dcsaver --no-user --no-date --no-clock   # only the large text
 ssh -t server dcsaver               # run it on another machine
 ```
 
-Any key ends it, and the left and right arrow keys switch themes. The `-t` of
+Any key ends it (but see `--lock`), and the left and right arrow keys switch themes. The `-t` of
 ssh is needed when you start dcsaver directly, because it needs a terminal.
 
 | Theme | |
@@ -57,6 +58,7 @@ ssh is needed when you start dcsaver directly, because it needs a terminal.
 | `-c`, `--cycle MIN` | switch to the next theme every MIN minutes |
 | `-f`, `--fps N` | frames per second, 1-30; lower is slower and uses less power |
 | `-d`, `--duration SEC` | end after SEC seconds |
+| `-l`, `--lock` | end only with your password, see [Locking](#locking) |
 | `-s`, `--stats` | print the resources used at the end |
 | `--only-clock` | show only the time, in large letters, and the date below it |
 | `--no-clock` | do not show the time |
@@ -96,8 +98,31 @@ set -g lock-after-time 300
 set -g lock-command "dcsaver"
 ```
 
-This is only a screensaver. It does not ask for a password, so it does not
-protect your session.
+Without `--lock` any key ends dcsaver, so it does not protect your session.
+
+### Locking
+
+With `--lock`, dcsaver ends only when you type the password of your user account
+and press Enter. Press any key to see the prompt. Esc clears what you have typed,
+and after a wrong password there is a pause of 2 seconds.
+
+The password is checked by `unix_chkpwd`, a small program that comes with PAM and
+is found on most Linux distributions, so dcsaver needs no special rights. It only
+knows local passwords, not those of LDAP, for example. dcsaver refuses to start
+with `--lock` if it can tell that the password could not be checked, for example
+because you log in with an SSH key and your account has no password.
+
+It locks one terminal, not the whole session:
+
+- In tmux or screen, their own keys would get around the lock, so `--lock` does
+  not start there. Let tmux lock its clients instead, with
+  `set -g lock-command "dcsaver --lock"` in `~/.tmux.conf`. It then starts after
+  `lock-after-time`, or at once with `tmux lock-client`.
+- It does not lock your desktop, your other terminals or other virtual consoles.
+- Over SSH it protects the session on the server. Someone at your computer can
+  still close the connection.
+- Anyone who can already run commands as you, or as root, can end it, for example
+  with `pkill dcsaver`. This is also the way out if you cannot unlock it.
 
 ## Resource usage
 

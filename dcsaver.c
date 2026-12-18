@@ -20,13 +20,15 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION     "1.4.0"
+#define VERSION     "1.5.0"
 #define MAX_COLS    512
 #define MAX_ROWS    200
 #define MAX_CELLS   (MAX_COLS * MAX_ROWS)
@@ -39,6 +41,8 @@
 #define SYNC_MIN    512   /* smaller frames are sent without sync markers */
 #define TIMER_SLACK 20000000 /* ns, lets the kernel merge our wakeups */
 #define MOVE_PERIOD 60    /* s between moves of the text, against burn-in */
+#define PROMPT_TIME 15    /* s until an unfinished password is forgotten */
+#define RETRY_TIME  2     /* s to wait after a wrong password */
 
 #define ARRAY_LEN(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
@@ -77,6 +81,7 @@ static int text_changed;               /* in this frame; size and place stay */
 enum { I_USER = 1, I_DATE = 2, I_CLOCK = 4, I_CPU = 8 };
 static int info_wanted = I_USER | I_DATE | I_CLOCK;
 static int info_items;                 /* those that fit in the width */
+static char login[256];                /* of the real user in /etc/passwd */
 static char user[256], date[16], hhmm[8], cpu_use[16] = "-.--%";
 static uint32_t info[MAX_USER + 48];
 static int info_len, info_shown;       /* not shown if there is no room */
@@ -872,7 +877,11 @@ static void find_user(void)
 			continue;
 		*pw = '\0';
 		id = strtoul(++uid, &end, 10);
-		if (end == uid || *end != ':' || id != geteuid())
+		if (end == uid || *end != ':')
+			continue;
+		if (id == getuid() && !*login)
+			snprintf(login, sizeof(login), "%.255s", line);
+		if (id != geteuid())
 			continue;
 		if (!*name || (env && !strcmp(line, env)))
 			snprintf(name, sizeof(name), "%s", line);
@@ -973,6 +982,213 @@ static void draw_info(void)
 		c[i] = info[i] == ' ' || info[i] == '\n' ? BLANK :
 		       CELL(utf8 || info[i] < 0x80 ? info[i] : '?',
 			    canon[INFO_COLOR], 0);
+}
+
+/* ------------------------------------------------------------------- lock */
+
+/*
+ * unix_chkpwd checks the password. It belongs to PAM, which uses it in programs
+ * that may not read /etc/shadow themselves, and it only accepts the user who
+ * runs it. It reads the password from a pipe and reports by its exit status.
+ */
+static const char *const checkers[] = {
+	"/usr/sbin/unix_chkpwd", "/sbin/unix_chkpwd", "/usr/bin/unix_chkpwd",
+	"/run/wrappers/bin/unix_chkpwd",
+};
+enum { WRONG_PASSWORD = 7, NO_ACCESS = 9, UNKNOWN_USER = 10 }; /* as in PAM */
+
+static int locked;                     /* only the password ends the program */
+static const char *checker;
+static char secret[256];               /* what has been typed */
+static int secret_len;
+static const char *lock_error;         /* shown until retry_at */
+static int64_t prompt_until, retry_at;
+
+/* Run a program with the given input. Returns its exit status, or -1. */
+static int run_helper(const char *const argv[], const char *in, size_t in_len,
+		      char *reply, size_t size)
+{
+	int to[2], from[2], status;
+	size_t got = 0;
+	ssize_t n;
+	pid_t pid;
+
+	if (pipe2(to, O_CLOEXEC) < 0)
+		return -1;
+	if (pipe2(from, O_CLOEXEC) < 0) {
+		close(to[0]);
+		close(to[1]);
+		return -1;
+	}
+	pid = fork();
+	if (pid == 0) {
+		int null = open("/dev/null", O_WRONLY | O_CLOEXEC);
+		sigset_t none;
+
+		sigemptyset(&none);
+		signal(SIGPIPE, SIG_DFL);
+		sigprocmask(SIG_SETMASK, &none, NULL);
+		dup2(to[0], STDIN_FILENO);
+		dup2(from[1], STDOUT_FILENO);
+		dup2(null, STDERR_FILENO);
+		execv(argv[0], (char *const *)(uintptr_t)argv);
+		_exit(127);
+	}
+	close(to[0]);
+	close(from[1]);
+	if (pid > 0 && in_len && write(to[1], in, in_len) < 0)
+		in_len = 0; /* the exit status will tell */
+	close(to[1]);
+	while (pid > 0) {
+		char skip[64];
+		int keep = got + 1 < size;
+		n = read(from[0], keep ? reply + got : skip,
+			 keep ? size - 1 - got : sizeof(skip));
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		if (keep)
+			got += (size_t)n;
+	}
+	close(from[0]);
+	if (size)
+		reply[got] = '\0';
+	if (pid < 0)
+		return -1;
+	while (waitpid(pid, &status, 0) < 0)
+		if (errno != EINTR)
+			return -1;
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* Prepare the lock. Returns the reason if it would not work, because a lock
+ * that cannot be opened, or that does not hold, is worse than none. */
+static const char *init_lock(void)
+{
+	const char *const status[] = { "/usr/bin/passwd", "-S", NULL };
+	const char *argv[] = { NULL, login, "chkexpiry", NULL };
+	const char *e;
+	char line[512], state[8];
+	int fd, result;
+
+	if (((e = getenv("TMUX")) && *e) || ((e = getenv("STY")) && *e))
+		return "the keys of tmux and screen would get around it; "
+		       "see \"Locking\" in the README";
+	if (!*login)
+		return "your account is not in /etc/passwd";
+	for (int i = 0; i < ARRAY_LEN(checkers) && !checker; i++)
+		if (!access(checkers[i], X_OK))
+			checker = checkers[i];
+	if (!checker)
+		return "unix_chkpwd, a part of PAM, is missing";
+
+	/* the pipes of run_helper() must not become stdin, stdout or stderr */
+	while ((fd = open("/dev/null", O_RDWR)) >= 0 && fd <= STDERR_FILENO)
+		;
+	if (fd >= 0)
+		close(fd);
+	signal(SIGPIPE, SIG_IGN);
+
+	/* Can it read /etc/shadow? Some containers and sandboxes prevent that. */
+	argv[0] = checker;
+	result = run_helper(argv, NULL, 0, NULL, 0);
+	if (result < 0 || result > 100 || result == NO_ACCESS ||
+	    result == UNKNOWN_USER)
+		return "unix_chkpwd cannot check passwords here";
+
+	/* Not every passwd tells this to users. L: locked, NP: no password. */
+	if (!run_helper(status, NULL, 0, line, sizeof(line)) &&
+	    sscanf(line, "%*s %7s", state) == 1 &&
+	    (*state == 'L' || *state == 'N'))
+		return "your account has no password";
+
+	/* keep the password out of core dumps, debuggers and the swap */
+	prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+	if (mlock(secret, sizeof(secret)) < 0)
+		return "cannot lock memory";
+	return NULL;
+}
+
+static void forget_secret(void)
+{
+	explicit_bzero(secret, sizeof(secret));
+	secret_len = 0;
+}
+
+static void check_secret(void)
+{
+	const char *const argv[] = { checker, login, "nonull", NULL };
+	int result;
+
+	secret[secret_len] = '\0';
+	result = run_helper(argv, secret, (size_t)secret_len + 1, NULL, 0);
+	forget_secret();
+	if (result == 0) {
+		quit = 1;
+		return;
+	}
+	lock_error = result == WRONG_PASSWORD ? "Wrong password" :
+		     "Cannot check the password";
+	retry_at = mono_us() + RETRY_TIME * 1000000;
+	prompt_until = retry_at;
+}
+
+static void type_secret(const char *b, ssize_t n)
+{
+	int64_t now = mono_us();
+	int visible = now < prompt_until;
+
+	if (now < retry_at)
+		return;
+	lock_error = NULL;
+	prompt_until = now + PROMPT_TIME * 1000000;
+	if (*b == '\033') { /* Esc, or a key that has no character */
+		if (n == 1)
+			forget_secret();
+		return;
+	}
+	if (!visible && n == 1 && (*b == ' ' || *b == '\r'))
+		return; /* only wakes it up */
+	for (; n > 0; b++, n--) {
+		if (*b == '\r' || *b == '\n') {
+			if (secret_len)
+				check_secret();
+			return; /* and ignore what was typed ahead */
+		} else if (*b == 0x7f || *b == '\b') {
+			while (secret_len && (secret[--secret_len] & 0xc0) == 0x80)
+				;
+		} else if (*b == 'U' - 64 || *b == 'C' - 64) {
+			forget_secret();
+		} else if ((unsigned char)*b >= ' ' &&
+			   secret_len < (int)sizeof(secret) - 1) {
+			secret[secret_len++] = *b;
+		}
+	}
+}
+
+/* The prompt covers the theme near the bottom while it is needed. */
+static void draw_prompt(void)
+{
+	char line[64];
+	int len, stars = 0, x, y = rows - 1 - (rows > 6);
+
+	if (!prompt_until)
+		return;
+	if (mono_us() >= prompt_until) {
+		prompt_until = 0;
+		forget_secret();
+		return;
+	}
+	for (int i = 0; i < secret_len; i++)
+		stars += (secret[i] & 0xc0) != 0x80;
+	len = snprintf(line, sizeof(line), " %s%.*s ",
+		       lock_error ? lock_error : "Password: ",
+		       lock_error ? 0 : stars, "********************************");
+	x = clamp((cols - len) / 2, 0, cols);
+	for (int i = len > cols ? len - cols : 0; i < len; i++, x++)
+		back[y * cols + x] = line[i] == ' ' ? BLANK :
+			CELL(line[i], canon[INFO_COLOR], 0);
 }
 
 /* ----------------------------------------------------------------- themes */
@@ -1546,6 +1762,8 @@ static void draw_frame(void)
 	memset(canvas, 0, cols * height);
 	themes[theme].step();
 	draw_info();
+	if (locked)
+		draw_prompt();
 	tick++;
 }
 
@@ -1624,7 +1842,8 @@ static void leave_terminal(void)
 	close(tty);
 }
 
-/* Any key ends the program, except left and right, which switch themes. */
+/* Any key ends the program, except left and right, which switch themes. If it
+ * is locked, the other keys are for the password. */
 static void read_keys(void)
 {
 	char b[64];
@@ -1633,9 +1852,14 @@ static void read_keys(void)
 	if (n < 0 && (errno == EAGAIN || errno == EINTR))
 		return;
 	if (n == 3 && b[0] == '\033' && (b[1] == '[' || b[1] == 'O') &&
-	    (b[2] == 'C' || b[2] == 'D')) {
+	    (b[2] == 'C' || b[2] == 'D') && !secret_len) {
 		theme = (theme + (b[2] == 'C' ? 1 : NTHEMES - 1)) % NTHEMES;
 		start_theme();
+		return;
+	}
+	if (locked && n > 0) {
+		type_secret(b, n);
+		explicit_bzero(b, sizeof(b));
 		return;
 	}
 	quit = 1;
@@ -1754,6 +1978,7 @@ static void usage(void)
 	       "  -f, --fps N          frames per second, 1-30 (default: 6-10 by theme);\n"
 	       "                       lower is slower and uses less power\n"
 	       "  -d, --duration SEC   end after SEC seconds\n"
+	       "  -l, --lock           end only with the password of the user\n"
 	       "  -s, --stats          print the resources used at the end\n"
 	       "      --only-clock     show only the time, with the date below it\n"
 	       "      --no-clock       do not show the time below the text\n"
@@ -1824,6 +2049,7 @@ int main(int argc, char **argv)
 		{ "cycle",    required_argument, NULL, 'c' },
 		{ "fps",      required_argument, NULL, 'f' },
 		{ "duration", required_argument, NULL, 'd' },
+		{ "lock",     no_argument,       NULL, 'l' },
 		{ "stats",    no_argument,       NULL, 's' },
 		{ "only-clock", no_argument,     NULL, O_ONLY_CLOCK },
 		{ "no-clock", no_argument,       NULL, O_NO_CLOCK },
@@ -1846,7 +2072,7 @@ int main(int argc, char **argv)
 	if (!rng)
 		rng = 1;
 	theme = -1;
-	while ((c = getopt_long(argc, argv, "t:c:f:d:shV", opts, NULL)) != -1) {
+	while ((c = getopt_long(argc, argv, "t:c:f:d:lshV", opts, NULL)) != -1) {
 		switch (c) {
 		case 't':
 			theme = -1;
@@ -1869,6 +2095,9 @@ int main(int argc, char **argv)
 		case 'd':
 			if ((duration = number(optarg, 1, 1000000000)) < 0)
 				return fail("--duration takes seconds", optarg);
+			break;
+		case 'l':
+			locked = 1;
 			break;
 		case 's':
 			stats = 1;
@@ -1911,6 +2140,8 @@ int main(int argc, char **argv)
 			return 2;
 		}
 	}
+	if (locked && duration)
+		return fail("--lock cannot be used with", "--duration");
 	if (only_clock) {
 		if (optind < argc)
 			return fail("--only-clock takes no text", argv[optind]);
@@ -1932,8 +2163,15 @@ int main(int argc, char **argv)
 	if (theme < 0)
 		theme = rnd(NTHEMES);
 
-	if (info_wanted & I_USER)
+	if (locked || info_wanted & I_USER)
 		find_user();
+	if (locked) {
+		const char *reason = init_lock();
+		if (reason) {
+			fprintf(stderr, "dcsaver: cannot lock: %s\n", reason);
+			return 1;
+		}
+	}
 	tzset();
 	detect_terminal();
 	if (enter_terminal() < 0) {
