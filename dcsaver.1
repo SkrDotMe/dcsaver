@@ -1,0 +1,175 @@
+.TH DCSAVER 1 2026-12-18 "dcsaver 1.7.0" "User Commands"
+.SH NAME
+dcsaver \- lightweight terminal screensaver
+.SH SYNOPSIS
+.B dcsaver
+.RI [ options ]
+.RI [ text ...]
+.SH DESCRIPTION
+.B dcsaver
+shows the host name, or the given
+.IR text ,
+in large letters with an animated theme, and the user name, the date and the
+time below it.
+Any key ends it, and the left and right arrow keys switch themes.
+.PP
+It is made to use little power and to work well over SSH.
+To start it directly with
+.BR ssh (1),
+use
+.BR "ssh \-t" ,
+because it needs a terminal.
+.SH OPTIONS
+.TP
+.BR \-t ", " \-\-theme " \fINAME\fR"
+Choose a theme, or
+.B random
+(the default).
+.TP
+.BR \-c ", " \-\-cycle " \fIMIN\fR"
+Switch to the next theme every
+.I MIN
+minutes.
+.TP
+.BR \-f ", " \-\-fps " \fIN\fR"
+Frames per second, 1\-30.
+Lower is slower and uses less power.
+.TP
+.BR \-d ", " \-\-duration " \fISEC\fR"
+End after
+.I SEC
+seconds.
+.TP
+.BR \-l ", " \-\-lock
+End only with the password of the user, see
+.BR LOCKING .
+.TP
+.BR \-s ", " \-\-stats
+Print the resources used at the end.
+.TP
+.B \-\-only\-clock
+Show only the time, in large letters, and the date below it.
+.TP
+.BR \-\-no\-clock ", " \-\-no\-date ", " \-\-no\-user
+Do not show the time, the date or the user name below the text.
+.TP
+.B \-\-seconds
+Show the seconds as well.
+.TP
+.B \-\-12h
+Show the time with AM and PM.
+.TP
+.B \-\-load
+Also show the load average of the machine over the last minute.
+.TP
+.B \-\-uptime
+Also show how long the machine has been running.
+.TP
+.B \-\-cpu
+Also show how much CPU
+.B dcsaver
+itself uses, as a percentage of one core.
+.TP
+.BI \-\-color " MODE"
+.BR auto ", " true ", " 256 ", " 16 " or " none .
+.TP
+.B \-\-ascii
+Do not use block characters.
+.TP
+.B \-\-unicode
+Use block characters whatever the locale is.
+.TP
+.BR \-h ", " \-\-help
+Show the help.
+.TP
+.BR \-V ", " \-\-version
+Show the version.
+.SH THEMES
+.TP 10
+.B drift
+Bounces around and changes color at every edge.
+.TP
+.B matrix
+Falling characters uncover the text.
+.TP
+.B snow
+Snow gathers on the letters.
+.TP
+.B fire
+The letters burn.
+.TP
+.B stars
+A flight through space.
+.TP
+.B life
+Conway's game of life grows out of the text.
+.TP
+.B storm
+Rain and lightning.
+.TP
+.B aquarium
+Fish swim behind the letters.
+.TP
+.B aurora
+Northern lights.
+.SH LOCKING
+With
+.BR \-\-lock ,
+.B dcsaver
+ends only when you type the password of your user account and press Enter.
+Esc clears what you have typed.
+The wait after a wrong password grows from 2 to 60 seconds.
+After unlocking,
+.B dcsaver
+prints how many attempts failed and when.
+.PP
+The password is checked by
+.BR unix_chkpwd (8),
+which only knows local passwords.
+.B dcsaver
+refuses to lock if it can tell that the password could not be checked, and
+inside
+.BR tmux (1)
+and
+.BR screen (1),
+whose own keys would get around the lock.
+.PP
+It locks one terminal only.
+Anyone who can already run commands as you can end it, for example with
+.BR "pkill dcsaver" .
+.SH ENVIRONMENT
+.TP
+.B DCSAVER_OPTS
+Options that are always used, as they would be written on the command line.
+Words can be quoted with ' or ".
+Options and text on the command line come later and win.
+.TP
+.BR COLORTERM ", " TERM ", " NO_COLOR
+Decide about the colors unless
+.B \-\-color
+is given.
+.TP
+.BR LC_ALL ", " LC_CTYPE ", " LANG
+Block characters are used if the locale is UTF\-8.
+.TP
+.B TZ
+The time zone.
+.SH EXIT STATUS
+0 on success, 1 if there is no terminal or it cannot be locked, 2 if the
+options are wrong.
+.SH EXAMPLES
+.TP
+.B dcsaver \-t snow \(dqBack at 14:30\(dq
+Your own text with a theme.
+.TP
+.B dcsaver \-\-only\-clock \-\-seconds
+A large clock.
+.TP
+.B export DCSAVER_OPTS=\(dq\-t aurora \-\-load \-\-uptime\(dq
+Set your defaults in the startup file of your shell.
+.TP
+.B ssh \-t server dcsaver
+Run it on another machine.
+.SH SEE ALSO
+.BR tmux (1),
+.BR ssh (1)

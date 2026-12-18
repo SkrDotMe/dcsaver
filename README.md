@@ -1,17 +1,25 @@
 # dcsaver
 
 A lightweight terminal screensaver for Linux, written in plain C. It shows the
-host name, or any text you give it, in large letters with six animated themes,
+host name, or any text you give it, in large letters with nine animated themes,
 and the user name, the date and the time below it. It works well over SSH and
 needs nothing but libc.
 
-| | |
-|---|---|
-| ![The fire theme](screenshots/fire.png) | ![The matrix theme](screenshots/matrix.png) |
-| ![The snow theme](screenshots/snow.png) | ![A large clock with the date below it](screenshots/only-clock.png) |
+| | | |
+|---|---|---|
+| ![drift](screenshots/drift.png) | ![matrix](screenshots/matrix.png) | ![snow](screenshots/snow.png) |
+| ![fire](screenshots/fire.png) | ![stars, with a large clock](screenshots/only-clock.png) | ![life](screenshots/life.png) |
+| ![storm](screenshots/storm.png) | ![aquarium](screenshots/aquarium.png) | ![aurora, with load and uptime](screenshots/aurora.png) |
 
-Screenshots from Windows Terminal: `fire`, `matrix`, `snow`, and `stars` with
-`--only-clock`.
+Screenshots from Windows Terminal. First row: `drift`, `matrix`, `snow`; second
+row: `fire`, `stars` with `--only-clock`, `life`; third row: `storm`, `aquarium`,
+`aurora` with `--load --uptime`.
+
+## Download
+
+The [releases](https://github.com/SkrDotMe/dcsaver/releases) have static binaries
+for x86-64 and ARM64. They run on any Linux distribution: unpack the archive and
+copy `dcsaver` to a directory in your `PATH`.
 
 ## Build
 
@@ -19,11 +27,14 @@ You need a C compiler and make.
 
 ```sh
 make
-sudo make install          # optional, installs to /usr/local/bin
+sudo make install          # optional, installs to /usr/local
 ```
 
+This also installs the manual (`man dcsaver`) and the completion for bash.
+
 `make static` builds a single file without any shared libraries. You can copy it
-to other Linux machines with the same processor architecture.
+to other Linux machines with the same processor architecture. `make test` runs
+the tests and needs Python 3.
 
 ## Usage
 
@@ -32,14 +43,16 @@ dcsaver                             # host name, random theme
 dcsaver -t fire                     # choose a theme
 dcsaver -t snow "Back at 14:30"     # your own text
 dcsaver --only-clock                # large clock with the date below it
+dcsaver --load --uptime             # also show the state of the machine
 dcsaver --lock                      # ends only with your password
 dcsaver -c 10                       # next theme every 10 minutes
 dcsaver --no-user --no-date --no-clock   # only the large text
 ssh -t server dcsaver               # run it on another machine
 ```
 
-Any key ends it (but see `--lock`), and the left and right arrow keys switch themes. The `-t` of
-ssh is needed when you start dcsaver directly, because it needs a terminal.
+Any key ends it (but see `--lock`), and the left and right arrow keys switch
+themes. The `-t` of ssh is needed when you start dcsaver directly, because it
+needs a terminal.
 
 | Theme | |
 |---|---|
@@ -49,8 +62,9 @@ ssh is needed when you start dcsaver directly, because it needs a terminal.
 | `fire` | the letters burn |
 | `stars` | a flight through space |
 | `life` | Conway's game of life grows out of the text |
-
-![Rendered overview of the six themes](preview.png)
+| `storm` | rain and lightning |
+| `aquarium` | fish swim behind the letters |
+| `aurora` | northern lights |
 
 | Option | |
 |---|---|
@@ -64,6 +78,10 @@ ssh is needed when you start dcsaver directly, because it needs a terminal.
 | `--no-clock` | do not show the time |
 | `--no-date` | do not show the date |
 | `--no-user` | do not show the user name |
+| `--seconds` | show the seconds as well |
+| `--12h` | show the time with AM and PM |
+| `--load` | also show the load average of the last minute |
+| `--uptime` | also show how long the machine has been running |
 | `--cpu` | also show how much CPU dcsaver itself uses |
 | `--color MODE` | `auto`, `true`, `256`, `16` or `none` |
 | `--ascii` | do not use block characters |
@@ -76,10 +94,10 @@ if a text does not fit even then, it is shown in normal characters. The built-in
 font covers ASCII and the accented letters of Latin-1, such as `äöåéñ`. Other
 characters are shown as `?`.
 
-The user name, the date and the time are those of the machine dcsaver runs on, so
-over SSH they are the server's. Set `TZ` to see the time of another zone, for
+Everything in the line below the text is about the machine dcsaver runs on, so
+over SSH it is about the server. Set `TZ` to see the time of another zone, for
 example `TZ=Europe/Helsinki dcsaver`. In a narrow terminal the date is left out
-first, then the user name.
+first, then the user name, the CPU use, the uptime and the load.
 
 With `--cpu` the line also shows the CPU use of dcsaver, such as `cpu 0.07%`. It
 is a percentage of one core, averaged over the last 5 seconds. The work of the
@@ -87,6 +105,18 @@ terminal and of ssh is not included.
 
 In every theme the text changes its place at least once a minute, so it does not
 burn in.
+
+### Default options
+
+Set `DCSAVER_OPTS` to use the same options every time, for example in
+`~/.bashrc`:
+
+```sh
+export DCSAVER_OPTS="-t aurora --load --uptime"
+```
+
+Words can be quoted as in the shell. Options on the command line come later and
+win, and `DCSAVER_OPTS= dcsaver` ignores the defaults once.
 
 ### Starting it automatically
 
@@ -147,19 +177,19 @@ Measured for one minute per theme on x86-64 Ubuntu (WSL 2) with the text
 
 | | 80x24 | 200x50 |
 |---|---|---|
-| CPU, percent of one core | 0.05-0.09 % | 0.08-0.18 % |
-| Wakeups per second | 6-10 | 6-10 |
+| CPU, percent of one core | 0.05-0.15 % | 0.07-0.20 % |
+| Wakeups per second | 5-10 | 5-10 |
 | Terminal output, `fire` | 17 KB/s | 49 KB/s |
-| Terminal output, other themes | 4-8 KB/s | 19-33 KB/s |
+| Terminal output, other themes | 1-9 KB/s | 5-33 KB/s |
 | Memory | 2.1 MB | 2.2 MB |
 
 Your terminal emulator uses power to draw the output as well. For the least work
-at both ends, choose `snow` or lower the frame rate, for example `-f 4`. Use
+at both ends, choose `aquarium` or lower the frame rate, for example `-f 4`. Use
 `dcsaver -s -d 60` to measure your own setup.
 
 How it gets there:
 
-- One thread sleeps in `ppoll()` between frames and runs at 6 to 10 frames per
+- One thread sleeps in `ppoll()` between frames and runs at 5 to 10 frames per
   second. The kernel may delay it by up to 20 ms to combine wakeups.
 - Only the cells that changed are sent, in a single write per frame.
 - The themes are designed to change few cells. In `drift`, for example, the
