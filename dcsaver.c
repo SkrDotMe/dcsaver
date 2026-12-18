@@ -28,14 +28,14 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION     "1.6.0"
+#define VERSION     "1.7.0"
 #define MAX_COLS    512
 #define MAX_ROWS    200
 #define MAX_CELLS   (MAX_COLS * MAX_ROWS)
 #define MAX_TEXT    256   /* characters */
 #define MAX_LINES   8     /* after wrapping */
 #define MAX_USER    32    /* characters of the user name */
-#define CPU_PERIOD  5     /* s between updates of the CPU use */
+#define CPU_PERIOD  5     /* s between updates of the CPU use and the load */
 #define MAX_SCALE   12
 #define CELL_BYTES  56    /* longest output for one cell, see flush_frame() */
 #define SYNC_MIN    512   /* smaller frames are sent without sync markers */
@@ -78,12 +78,16 @@ static int text_changed;               /* in this frame; size and place stay */
 /* A line of plain characters below the text. */
 #define INFO_H      4                  /* pixels: an empty row and the line */
 #define INFO_COLOR  255                /* palette index, set by the themes */
-enum { I_USER = 1, I_DATE = 2, I_CLOCK = 4, I_CPU = 8 };
+enum { I_HALF = 1, I_USER = 2, I_DATE = 4, I_CLOCK = 8, I_LOAD = 16,
+       I_UPTIME = 32, I_CPU = 64 };
 static int info_wanted = I_USER | I_DATE | I_CLOCK;
 static int info_items;                 /* those that fit in the width */
 static char login[256];                /* of the real user in /etc/passwd */
-static char user[256], date[16], hhmm[8], cpu_use[16] = "-.--%";
-static uint32_t info[MAX_USER + 48];
+static int seconds, twelve_hours;      /* how to show the time */
+static char user[256], date[16], cpu_use[16] = "-.--%", load[16], uptime[32];
+static char digits[16], daytime[24];   /* the time without and with AM or PM */
+static const char *half = "";          /* AM or PM */
+static uint32_t info[MAX_USER + 96];
 static int info_len, info_shown;       /* not shown if there is no room */
 
 /* The text and the line below it, which move together. */
@@ -895,8 +899,10 @@ static void find_user(void)
 static void write_info(int items)
 {
 	const struct { int item; const char *label, *value; } all[] = {
-		{ I_USER, "", user }, { I_DATE, "", date },
-		{ I_CLOCK, "", hhmm }, { I_CPU, "cpu ", cpu_use },
+		{ I_HALF, "", half }, { I_USER, "", user },
+		{ I_DATE, "", date }, { I_CLOCK, "", daytime },
+		{ I_LOAD, "load ", load }, { I_UPTIME, "up ", uptime },
+		{ I_CPU, "cpu ", cpu_use },
 	};
 
 	info_len = 0;
@@ -914,17 +920,60 @@ static void write_info(int items)
 
 static int update_clock(void)
 {
-	static time_t minute = -1;
-	time_t now = time(NULL);
+	static time_t last = -1;
+	time_t now = time(NULL), unit = seconds ? now : now / 60;
 	struct tm tm;
+	int n;
 
-	if (!(only_clock || info_wanted & (I_DATE | I_CLOCK)) ||
-	    now / 60 == minute ||
+	if (!(only_clock || info_wanted & (I_DATE | I_CLOCK)) || unit == last ||
 	    !localtime_r(&now, &tm))
 		return 0;
-	minute = now / 60;
+	last = unit;
 	strftime(date, sizeof(date), "%a %d %b", &tm);
-	strftime(hhmm, sizeof(hhmm), "%H:%M", &tm);
+	if (twelve_hours) {
+		half = tm.tm_hour < 12 ? "AM" : "PM";
+		n = snprintf(digits, sizeof(digits), "%d",
+			     (tm.tm_hour + 11) % 12 + 1);
+	} else {
+		n = snprintf(digits, sizeof(digits), "%02d", tm.tm_hour);
+	}
+	strftime(digits + n, sizeof(digits) - n, seconds ? ":%M:%S" : ":%M", &tm);
+	snprintf(daytime, sizeof(daytime), "%s%s%s", digits, *half ? " " : "",
+		 half);
+	return 1;
+}
+
+/* The load average of the last minute, and the time since the start. */
+static int update_system(void)
+{
+	static int64_t next;
+	int64_t now;
+
+	if (!(info_wanted & (I_LOAD | I_UPTIME)) || (now = mono_us()) < next)
+		return 0;
+	next = now + CPU_PERIOD * 1000000;
+	if (info_wanted & I_LOAD) {
+		int fd = open("/proc/loadavg", O_RDONLY | O_CLOEXEC);
+		ssize_t n = fd < 0 ? 0 : read(fd, load, sizeof(load) - 1);
+		load[n > 0 ? n : 0] = '\0';
+		load[strcspn(load, " ")] = '\0';
+		if (fd >= 0)
+			close(fd);
+	}
+	if (info_wanted & I_UPTIME) {
+		struct timespec ts = { 0 };
+		long m;
+		clock_gettime(CLOCK_BOOTTIME, &ts);
+		m = (long)(ts.tv_sec / 60);
+		if (m < 60)
+			snprintf(uptime, sizeof(uptime), "%ldm", m);
+		else if (m < 24 * 60)
+			snprintf(uptime, sizeof(uptime), "%ldh %ldm",
+				 m / 60, m % 60);
+		else
+			snprintf(uptime, sizeof(uptime), "%ldd %ldh",
+				 m / (24 * 60), m / 60 % 24);
+	}
 	return 1;
 }
 
@@ -961,9 +1010,9 @@ static int update_cpu(void)
 /* Leave out items until the line fits in the width of the terminal. */
 static void fit_info(void)
 {
-	static const int order[] = { I_DATE, I_USER, I_CPU, I_CLOCK };
+	static const int order[] = { I_DATE, I_USER, I_CPU, I_UPTIME, I_LOAD,
+				     I_CLOCK };
 
-	update_clock();
 	write_info(info_wanted);
 	for (int i = 0; i < ARRAY_LEN(order) && info_len > cols; i++)
 		write_info(info_items & ~order[i]);
@@ -1734,6 +1783,343 @@ static void life_step(void)
 	compose();
 }
 
+/* --- storm: rain and lightning --- */
+
+#define MAX_RAIN      150
+#define STEEL_LEVELS  6
+#define FLASH         10 /* frames from the lightning until it is dark again */
+enum { DRIZZLE = 1, SHOWER, SPLASH, STEEL, LIT = STEEL + STEEL_LEVELS,
+       BOLT = LIT + FLASH };
+
+static struct { int x, y, speed; } raindrops[MAX_RAIN]; /* y in 1/16 rows */
+static int nraindrops, flash, next_flash;
+static struct { int from, to; int16_t x[MAX_ROWS * 2]; } bolts[2];
+
+static void new_raindrop(int i, int above)
+{
+	raindrops[i].x = rnd(cols);
+	raindrops[i].y = -16 * (int)rnd(above);
+	raindrops[i].speed = 12 + rnd(18);
+}
+
+static void storm_init(void)
+{
+	palette[DRIZZLE] = RGB(60, 75, 105); /* far */
+	palette[SHOWER]  = RGB(110, 140, 185); /* near */
+	palette[SPLASH]  = RGB(150, 180, 215);
+	text_gradient(STEEL, STEEL_LEVELS, RGB(150, 170, 205), RGB(65, 90, 145));
+	gradient(LIT, FLASH, RGB(115, 135, 180), RGB(255, 255, 245));
+	gradient(BOLT, 4, RGB(90, 85, 150), RGB(250, 245, 255));
+	palette[INFO_COLOR] = RGB(125, 145, 180);
+	center_text();
+	nraindrops = clamp(cols * rows / 26, 4, MAX_RAIN);
+	for (int i = 0; i < nraindrops; i++)
+		new_raindrop(i, rows * 2);
+	flash = 0;
+	next_flash = fps * 3;
+}
+
+/* A jagged path from the sky to the text or the ground, and a branch of it. */
+static void new_bolt(void)
+{
+	int x = rnd(cols), dir = rnd(2) ? 1 : -1, y;
+
+	for (y = 0; y < height && !on_text(x, y); y++) {
+		bolts[0].x[y] = x;
+		if (!rnd(4))
+			dir = -dir;
+		x = clamp(x + dir * (int)rnd(3), 0, cols - 1);
+	}
+	bolts[0].from = 0;
+	bolts[0].to = y;
+
+	bolts[1].from = y / 4 + rnd(y / 3 + 1);
+	bolts[1].to = clamp(bolts[1].from + height / 4, 0, y);
+	x = y ? bolts[0].x[clamp(bolts[1].from, 0, y - 1)] : 0;
+	dir = rnd(2) ? 1 : -1;
+	for (y = bolts[1].from; y < bolts[1].to; y++) {
+		bolts[1].x[y] = x;
+		x = clamp(x + dir * (int)rnd(4), 0, cols - 1);
+	}
+}
+
+static void draw_bolt(int i, int color)
+{
+	for (int y = bolts[i].from; y < bolts[i].to; y++) {
+		int x = bolts[i].x[y];
+		int old = y > bolts[i].from ? bolts[i].x[y - 1] : x;
+		int step = x < old ? 1 : -1;
+		canvas[y * cols + x] = color;
+		while (abs(x - old) > 1) {
+			x += step;
+			canvas[y * cols + x] = color;
+		}
+	}
+}
+
+static void storm_step(void)
+{
+	if (time_to_move())
+		move_text();
+	if (flash) {
+		flash--;
+	} else if (!next_flash--) {
+		/* far apart, and it fades slowly: nothing here flickers */
+		flash = FLASH;
+		next_flash = fps * (6 + (int)rnd(14));
+		new_bolt();
+	}
+	if (flash > FLASH - 4) {
+		draw_bolt(0, BOLT + flash - (FLASH - 3));
+		if (flash > FLASH - 2)
+			draw_bolt(1, BOLT + 1);
+	}
+	FOR_TEXT(x, y, p)
+		canvas[p] = flash ? LIT + flash - 1 :
+				    STEEL + y * STEEL_LEVELS / text_h;
+	compose();
+
+	for (int i = 0; i < nraindrops; i++) {
+		int x = raindrops[i].x, y = raindrops[i].y >> 4, end;
+		int near = raindrops[i].speed >= 20;
+
+		raindrops[i].y += raindrops[i].speed;
+		end = raindrops[i].y >> 4;
+		/* near drops hit the letters, the others pass behind them */
+		while (y < end && y + 1 < rows &&
+		       !(near && y + 1 >= 0 && (on_text(x, y * 2 + 2) ||
+						on_text(x, y * 2 + 3))))
+			y++;
+		if (y < end) {
+			if (near && y >= 0)
+				overlay(x, y, '.', SPLASH);
+			new_raindrop(i, rows / 2 + 1);
+		} else if (y >= 0) {
+			overlay(x, y, near ? '|' : '\'', near ? SHOWER : DRIZZLE);
+		}
+	}
+}
+
+/* --- aquarium: fish swim behind the letters --- */
+
+#define MAX_FISH      40
+#define MAX_BUBBLES   40
+#define WATER_LEVELS  8
+#define FISH_COLORS   5
+enum { WATER = 1, SCALES = WATER + WATER_LEVELS, BUBBLE = SCALES + FISH_COLORS,
+       WEED, WEED_TIP };
+
+static const char *const fish_shapes[][2] = { /* to the right, to the left */
+	{ "><>", "<><" }, { "><('>", "<')><" }, { "><(((o>", "<o)))><" },
+};
+static struct { int x, y, speed, shape, color; } fish[MAX_FISH]; /* x: 1/16 */
+static struct { int x, y, speed; } bubbles[MAX_BUBBLES]; /* y in 1/16 rows */
+static int nfish, nbubbles;
+
+static void new_fish(int i)
+{
+	int len;
+
+	fish[i].shape = rnd(ARRAY_LEN(fish_shapes));
+	fish[i].color = SCALES + rnd(FISH_COLORS);
+	fish[i].speed = 2 + rnd(6);
+	fish[i].y = rnd(rows > 4 ? rows - 2 : rows);
+	len = (int)strlen(fish_shapes[fish[i].shape][0]);
+	fish[i].x = -len * 16;
+	if (rnd(2)) {
+		fish[i].speed = -fish[i].speed;
+		fish[i].x = cols * 16;
+	}
+}
+
+/* Bubbles come from the mouths of the fish, or from the ground. */
+static void new_bubble(int i)
+{
+	int f = rnd(nfish * 2);
+
+	bubbles[i].x = rnd(cols);
+	bubbles[i].y = rows * 16 + rnd(rows * 16);
+	bubbles[i].speed = 5 + rnd(6);
+	if (f < nfish && fish[f].x >= 0 && fish[f].x >> 4 < cols) {
+		bubbles[i].x = fish[f].x >> 4;
+		bubbles[i].y = fish[f].y * 16;
+	}
+}
+
+static void aquarium_init(void)
+{
+	text_gradient(WATER, WATER_LEVELS, RGB(150, 240, 255), RGB(0, 110, 200));
+	palette[SCALES]     = RGB(255, 140, 40);
+	palette[SCALES + 1] = RGB(255, 215, 70);
+	palette[SCALES + 2] = RGB(255, 95, 115);
+	palette[SCALES + 3] = RGB(195, 130, 255);
+	palette[SCALES + 4] = RGB(205, 215, 225);
+	palette[BUBBLE]     = RGB(95, 170, 205);
+	palette[WEED]       = RGB(0, 110, 60);
+	palette[WEED_TIP]   = RGB(60, 175, 80);
+	palette[INFO_COLOR] = RGB(90, 175, 205);
+	center_text();
+	nfish = clamp(cols * rows / 160, 2, MAX_FISH);
+	nbubbles = clamp(cols * rows / 200, 2, MAX_BUBBLES);
+	for (int i = 0; i < nfish; i++) {
+		new_fish(i);
+		fish[i].x = rnd(cols) * 16;
+	}
+	for (int i = 0; i < nbubbles; i++)
+		new_bubble(i);
+}
+
+static void aquarium_step(void)
+{
+	if (time_to_move())
+		move_text();
+	FOR_TEXT(x, y, p)
+		canvas[p] = WATER + y * WATER_LEVELS / text_h;
+	compose();
+
+	/* Each plant sways in its own time. */
+	for (int x = 0; x < cols; x++) {
+		uint32_t h = hash(x + 1);
+		int len = 2 + (int)(h >> 8) % (rows / 4 + 1);
+		int sway = (tick + (h >> 16) % 64) / (unsigned)(fps * 2);
+		if (h % 7 || len >= rows)
+			continue;
+		for (int i = 0; i < len; i++)
+			overlay(x, rows - 1 - i, (i + sway) & 1 ? '(' : ')',
+				i < len - 1 ? WEED : WEED_TIP);
+	}
+	for (int i = 0; i < nfish; i++) {
+		const char *c = fish_shapes[fish[i].shape][fish[i].speed < 0];
+		int x, len = (int)strlen(c);
+
+		fish[i].x += fish[i].speed;
+		x = fish[i].x >> 4;
+		if (fish[i].speed < 0 ? x < -len : x >= cols) {
+			new_fish(i);
+			continue;
+		}
+		for (int k = 0; k < len; k++)
+			if (x + k >= 0 && x + k < cols)
+				overlay(x + k, fish[i].y, c[k], fish[i].color);
+	}
+	for (int i = 0; i < nbubbles; i++) {
+		int old = bubbles[i].y >> 4, y;
+
+		bubbles[i].y -= bubbles[i].speed;
+		y = bubbles[i].y >> 4;
+		if (y < 0) {
+			new_bubble(i);
+			continue;
+		}
+		if (y != old && !rnd(3))
+			bubbles[i].x = clamp(bubbles[i].x + (rnd(2) ? 1 : -1), 0,
+					     cols - 1);
+		if (y < rows) /* they grow on the way up */
+			overlay(bubbles[i].x, y, y > rows * 2 / 3 ? '.' :
+				y > rows / 4 ? 'o' : 'O', BUBBLE);
+	}
+}
+
+/* --- aurora: northern lights --- */
+
+#define CURTAIN_STEPS  6 /* colors from the lower edge to the top */
+#define CURTAIN_GLOW   5 /* degrees of brightness */
+#define FROST_LEVELS   6
+enum { NIGHT_STAR = 1, CURTAIN = NIGHT_STAR + 2,
+       FROST = CURTAIN + CURTAIN_STEPS * CURTAIN_GLOW };
+
+static uint8_t curtain[CURTAIN_GLOW][CURTAIN_STEPS]; /* palette indexes */
+static int aurora_start; /* so that it is not the same every time */
+
+/* A wave like a sine, from -256 to 256; 1024 is the whole circle. */
+static int wave(int a)
+{
+	int x = a & 511, v = x * (512 - x) / 256;
+	return a & 512 ? -v : v;
+}
+
+static void aurora_init(void)
+{
+	static const struct rgb tints[CURTAIN_STEPS] = {
+		{ 95, 215, 135 }, { 35, 185, 110 }, { 20, 145, 115 },
+		{ 35, 105, 130 }, { 70, 65, 130 },  { 60, 35, 90 },
+	};
+
+	/* Dark blends would all turn into gray with fewer colors, so these are
+	 * colors that exist there, for dim, medium and bright light. */
+	static const struct rgb few[2][3][CURTAIN_STEPS] = { {
+		{ { 0, 95, 0 }, { 0, 95, 0 }, { 0, 95, 95 },
+		  { 0, 0, 95 }, { 0, 0, 95 }, { 0, 0, 95 } },
+		{ { 0, 135, 95 }, { 0, 95, 0 }, { 0, 95, 95 },
+		  { 0, 95, 95 }, { 0, 0, 95 }, { 95, 0, 95 } },
+		{ { 0, 175, 95 }, { 0, 135, 95 }, { 0, 135, 95 },
+		  { 0, 95, 135 }, { 95, 0, 135 }, { 95, 0, 95 } },
+	}, {
+		{ { 0, 0, 170 }, { 0, 0, 170 }, { 0, 0, 0 },
+		  { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } },
+		{ { 0, 170, 0 }, { 0, 170, 0 }, { 0, 0, 170 },
+		  { 0, 0, 170 }, { 0, 0, 170 }, { 0, 0, 0 } },
+		{ { 0, 170, 0 }, { 0, 170, 0 }, { 0, 170, 170 },
+		  { 0, 0, 170 }, { 0, 0, 170 }, { 170, 0, 170 } },
+	} };
+
+	palette[NIGHT_STAR]     = RGB(75, 80, 100);
+	palette[NIGHT_STAR + 1] = RGB(170, 175, 195);
+	for (int g = 0; g < CURTAIN_GLOW; g++)
+		for (int i = 0; i < CURTAIN_STEPS; i++) {
+			struct rgb c = tints[i];
+			int f = g + 1, of = CURTAIN_GLOW + 1;
+			int n = CURTAIN + g * CURTAIN_STEPS + i;
+			c = RGB(c.r * f / of, c.g * f / of, c.b * f / of);
+			if (color_mode == C_256 || color_mode == C_16)
+				c = few[color_mode == C_16][(g + 1) / 2][i];
+			palette[n] = c;
+			curtain[g][i] = c.r | c.g | c.b ? n : 0;
+		}
+	gradient(FROST, FROST_LEVELS, RGB(255, 255, 255),
+		 color_mode == C_16 ? RGB(255, 255, 255) : RGB(165, 235, 225));
+	palette[INFO_COLOR] = RGB(150, 190, 185);
+	center_text();
+	aurora_start = rnd(1 << 14);
+}
+
+static void aurora_step(void)
+{
+	int t = tick + aurora_start;
+
+	if (time_to_move())
+		move_text();
+	for (int x = 0; x < cols; x++) {
+		int a = x * 1024 / cols, b = x * 1024 / (cols + 40);
+		/* the lower edge, the height and the brightness of the light */
+		int edge = height * 46 / 100 +
+			   wave(a + t * 2) * height / 10 / 256 +
+			   wave(b * 3 - t * 3) * height / 24 / 256;
+		int len = height * 34 / 100 +
+			  wave(b * 2 + t * 2 + 300) * height / 10 / 256 +
+			  (int)(hash(x / 2) % (height / 10 + 1));
+		int glow = 300 + wave(a * 2 - t * 3) + wave(b * 5 + t * 4) / 2;
+
+		glow = glow < 0 ? -1 : glow * CURTAIN_GLOW / 685;
+		if (glow < 0 || len < 1)
+			continue;
+		for (int i = 0; i < len && i <= edge; i++) {
+			canvas[(edge - i) * cols + x] =
+				curtain[glow][i * CURTAIN_STEPS / len];
+		}
+	}
+	if (color_mode == C_NONE) /* could not be told from the letters */
+		memset(canvas, 0, cols * height);
+	FOR_TEXT(x, y, p)
+		canvas[p] = FROST + y * FROST_LEVELS / text_h;
+	compose();
+	for (int i = 0; i < cols * rows / 50; i++) {
+		uint32_t h = hash(i + 77);
+		int bright = (tick + h % 256) / (unsigned)(fps * 4) % 5 == 0;
+		overlay(h % cols, (h >> 12) % rows, '.', NIGHT_STAR + bright);
+	}
+}
+
 static const struct theme {
 	const char *name, *about;
 	int fps, percent; /* how much of the screen the text may fill */
@@ -1751,6 +2137,12 @@ static const struct theme {
 	  10, 90, stars_init, stars_step },
 	{ "life",   "Conway's game of life grows out of the text",
 	  6, 90, life_init, life_step },
+	{ "storm",  "rain and lightning",
+	  10, 90, storm_init, storm_step },
+	{ "aquarium", "fish swim behind the letters",
+	  8, 90, aquarium_init, aquarium_step },
+	{ "aurora", "northern lights",
+	  5, 90, aurora_init, aurora_step },
 };
 #define NTHEMES  ARRAY_LEN(themes)
 
@@ -1764,9 +2156,11 @@ static void start_theme(void)
 	tick = 0;
 	full_blocks = 0;
 	memset(palette, 0, sizeof(palette));
+	update_clock();
+	update_system();
 	fit_info();
 	if (only_clock)
-		text_len = add_text(text, 0, MAX_TEXT, hhmm);
+		text_len = add_text(text, 0, MAX_TEXT, digits);
 	text_changed = 0;
 	layout(t->percent);
 	measure_box();
@@ -1774,19 +2168,26 @@ static void start_theme(void)
 	build_palette();
 }
 
-/* Keep the time and the CPU use current. Their width never changes, so
- * everything stays in its place. */
+/* Keep the time and the other values current. When that changes the width, the
+ * text stays where it is as far as possible. */
 static void update_values(void)
 {
-	int minute = update_clock();
+	int clock = update_clock(), others = update_cpu() | update_system();
+	int old_len = info_len, old_x = text_x, old_y = text_y, old_w = text_w;
 
-	text_changed = minute && only_clock;
-	if (text_changed) {
-		text_len = add_text(text, 0, MAX_TEXT, hhmm);
-		layout(themes[theme].percent);
-	}
-	if (update_cpu() || minute)
-		write_info(info_items);
+	text_changed = clock && only_clock;
+	if (text_changed)
+		text_len = add_text(text, 0, MAX_TEXT, digits);
+	if (clock || others)
+		fit_info();
+	if (!text_changed && info_len == old_len)
+		return;
+	layout(themes[theme].percent);
+	measure_box();
+	place_text(clamp(old_x + (old_w - text_w) / 2 - (box_w - text_w) / 2,
+			 0, cols - box_w), clamp(box_y, 0, height - box_h));
+	if (text_x != old_x || text_y != old_y)
+		text_changed = 1;
 }
 
 static void draw_frame(void)
@@ -1984,7 +2385,7 @@ static long peak_memory(void)
 	return kb;
 }
 
-static void print_stats(double seconds)
+static void print_stats(double time)
 {
 	struct rusage u;
 	double cpu;
@@ -1994,10 +2395,10 @@ static void print_stats(double seconds)
 	      (double)(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6;
 	printf("%s %dx%d: %.1f s, %.1f ms CPU (%.3f%%), %.1f wakeups/s, "
 	       "%.1f frames/s, %.2f KB/s, %ld KB memory\n",
-	       themes[theme].name, cols, rows, seconds, cpu * 1e3,
-	       cpu * 100 / seconds, (double)total_wakeups / seconds,
-	       (double)total_frames / seconds,
-	       (double)total_bytes / seconds / 1000, peak_memory());
+	       themes[theme].name, cols, rows, time, cpu * 1e3,
+	       cpu * 100 / time, (double)total_wakeups / time,
+	       (double)total_frames / time,
+	       (double)total_bytes / time / 1000, peak_memory());
 }
 
 static void usage(void)
@@ -2017,12 +2418,18 @@ static void usage(void)
 	       "      --no-clock       do not show the time below the text\n"
 	       "      --no-date        do not show the date below the text\n"
 	       "      --no-user        do not show the user name below the text\n"
+	       "      --seconds        show the seconds as well\n"
+	       "      --12h            show the time with AM and PM\n"
+	       "      --load           show the load of the machine below the text\n"
+	       "      --uptime         show how long the machine has been running\n"
 	       "      --cpu            show the CPU use of dcsaver below the text\n"
 	       "      --color MODE     auto, true, 256, 16 or none (also: NO_COLOR)\n"
 	       "      --ascii          do not use block characters\n"
 	       "      --unicode        use block characters whatever the locale is\n"
 	       "  -h, --help           show this help\n"
-	       "  -V, --version        show the version\n\nThemes:\n");
+	       "  -V, --version        show the version\n\n"
+	       "The variable DCSAVER_OPTS can hold options that are always used.\n\n"
+	       "Themes:\n");
 	for (int i = 0; i < NTHEMES; i++)
 		printf("  %-8s %s\n", themes[i].name, themes[i].about);
 }
@@ -2073,10 +2480,15 @@ static void detect_terminal(void)
 	}
 }
 
-int main(int argc, char **argv)
+static struct { int duration, cycle, stats; } opt;
+
+/* Returns the exit status if the program should end, or -1. The options can
+ * come from DCSAVER_OPTS first and then from the command line, which wins. */
+static int parse_options(int argc, char **argv)
 {
 	enum { O_COLOR = 256, O_ASCII, O_UNICODE, O_NO_CLOCK, O_NO_DATE,
-	       O_NO_USER, O_CPU, O_ONLY_CLOCK };
+	       O_NO_USER, O_CPU, O_ONLY_CLOCK, O_SECONDS, O_12H, O_LOAD,
+	       O_UPTIME };
 	static const struct option opts[] = {
 		{ "theme",    required_argument, NULL, 't' },
 		{ "cycle",    required_argument, NULL, 'c' },
@@ -2088,6 +2500,10 @@ int main(int argc, char **argv)
 		{ "no-clock", no_argument,       NULL, O_NO_CLOCK },
 		{ "no-date",  no_argument,       NULL, O_NO_DATE },
 		{ "no-user",  no_argument,       NULL, O_NO_USER },
+		{ "seconds",  no_argument,       NULL, O_SECONDS },
+		{ "12h",      no_argument,       NULL, O_12H },
+		{ "load",     no_argument,       NULL, O_LOAD },
+		{ "uptime",   no_argument,       NULL, O_UPTIME },
 		{ "cpu",      no_argument,       NULL, O_CPU },
 		{ "color",    required_argument, NULL, O_COLOR },
 		{ "ascii",    no_argument,       NULL, O_ASCII },
@@ -2098,13 +2514,9 @@ int main(int argc, char **argv)
 	};
 	/* in the order of color_mode */
 	static const char *const modes[] = { "auto", "none", "16", "256", "true" };
-	int duration = 0, cycle = 0, stats = 0, c, i;
-	int64_t start = mono_us();
+	int clock_here = 0, c, i;
 
-	rng ^= (uint32_t)start * 2654435761u ^ (uint32_t)getpid() << 8;
-	if (!rng)
-		rng = 1;
-	theme = -1;
+	optind = 0; /* start over */
 	while ((c = getopt_long(argc, argv, "t:c:f:d:lshV", opts, NULL)) != -1) {
 		switch (c) {
 		case 't':
@@ -2118,7 +2530,7 @@ int main(int argc, char **argv)
 				return fail("unknown theme", optarg);
 			break;
 		case 'c':
-			if ((cycle = number(optarg, 1, 1440)) < 0)
+			if ((opt.cycle = number(optarg, 1, 1440)) < 0)
 				return fail("--cycle takes 1-1440 minutes", optarg);
 			break;
 		case 'f':
@@ -2126,17 +2538,17 @@ int main(int argc, char **argv)
 				return fail("--fps takes 1-30", optarg);
 			break;
 		case 'd':
-			if ((duration = number(optarg, 1, 1000000000)) < 0)
+			if ((opt.duration = number(optarg, 1, 1000000000)) < 0)
 				return fail("--duration takes seconds", optarg);
 			break;
 		case 'l':
 			locked = 1;
 			break;
 		case 's':
-			stats = 1;
+			opt.stats = 1;
 			break;
 		case O_ONLY_CLOCK:
-			only_clock = 1;
+			only_clock = clock_here = 1;
 			break;
 		case O_NO_CLOCK:
 			info_wanted &= ~I_CLOCK;
@@ -2146,6 +2558,18 @@ int main(int argc, char **argv)
 			break;
 		case O_NO_USER:
 			info_wanted &= ~I_USER;
+			break;
+		case O_SECONDS:
+			seconds = 1;
+			break;
+		case O_12H:
+			twelve_hours = 1;
+			break;
+		case O_LOAD:
+			info_wanted |= I_LOAD;
+			break;
+		case O_UPTIME:
+			info_wanted |= I_UPTIME;
 			break;
 		case O_CPU:
 			info_wanted |= I_CPU;
@@ -2173,17 +2597,82 @@ int main(int argc, char **argv)
 			return 2;
 		}
 	}
-	if (locked && duration)
-		return fail("--lock cannot be used with", "--duration");
-	if (only_clock) {
-		if (optind < argc)
+	if (optind < argc) {
+		if (clock_here)
 			return fail("--only-clock takes no text", argv[optind]);
-		info_wanted &= ~(I_USER | I_CLOCK);
+		only_clock = text_len = 0;
 	}
 	for (i = optind; i < argc; i++) {
 		if (i > optind)
 			text_len = add_text(text, text_len, MAX_TEXT, " ");
 		text_len = add_text(text, text_len, MAX_TEXT, argv[i]);
+	}
+	return -1;
+}
+
+/* Split a line into words like a shell, with quotes but nothing else. Returns
+ * the number of words, or -1 if it is too long or a quote is not closed. */
+static int split_words(const char *s, char *buf, size_t size, char **words,
+		       int max)
+{
+	char quote = 0, *end = buf + size;
+	int n = 0, inside = 0;
+
+	for (;; s++) {
+		if (!*s && quote)
+			return -1;
+		if (!quote && (!*s || *s == ' ' || *s == '\t' || *s == '\n')) {
+			if (inside)
+				*buf++ = '\0';
+			inside = 0;
+			if (!*s)
+				return n;
+			continue;
+		}
+		if (buf + 2 > end || (!inside && n == max))
+			return -1;
+		if (!inside)
+			words[n++] = buf;
+		inside = 1;
+		if (quote ? *s == quote : *s == '"' || *s == '\'')
+			quote = quote ? 0 : *s;
+		else
+			*buf++ = *s;
+	}
+}
+
+int main(int argc, char **argv)
+{
+	const char *env = getenv("DCSAVER_OPTS");
+	int64_t start = mono_us();
+	int i;
+
+	rng ^= (uint32_t)start * 2654435761u ^ (uint32_t)getpid() << 8;
+	if (!rng)
+		rng = 1;
+	theme = -1;
+	if (env && *env) {
+		static char buf[1024], name[] = "DCSAVER_OPTS";
+		char *words[66] = { name };
+		int n = split_words(env, buf, sizeof(buf), words + 1, 64);
+		if (n < 0)
+			return fail("cannot read DCSAVER_OPTS", env);
+		i = parse_options(n + 1, words);
+		if (i > 0)
+			fputs("The error is in DCSAVER_OPTS.\n", stderr);
+		if (i >= 0)
+			return i;
+	}
+	i = parse_options(argc, argv);
+	if (i >= 0)
+		return i;
+
+	if (locked && opt.duration)
+		return fail("--lock cannot be used with", "--duration");
+	if (only_clock) {
+		info_wanted &= ~(I_USER | I_CLOCK);
+		if (twelve_hours)
+			info_wanted |= I_HALF;
 	}
 	for (i = 0; i < text_len && (text[i] == ' ' || text[i] == '\n' ||
 				     text[i] == 0xa0); i++)
@@ -2212,11 +2701,11 @@ int main(int argc, char **argv)
 		      "ssh -t host dcsaver\n", stderr);
 		return 1;
 	}
-	run((int64_t)duration * 1000000, (int64_t)cycle * 60000000);
+	run((int64_t)opt.duration * 1000000, (int64_t)opt.cycle * 60000000);
 	leave_terminal();
 	if (locked)
 		report_failed();
-	if (stats)
+	if (opt.stats)
 		print_stats((double)(mono_us() - start) / 1e6);
 	return 0;
 }
