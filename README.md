@@ -104,7 +104,21 @@ Without `--lock` any key ends dcsaver, so it does not protect your session.
 
 With `--lock`, dcsaver ends only when you type the password of your user account
 and press Enter. Press any key to see the prompt. Esc clears what you have typed,
-and after a wrong password there is a pause of 2 seconds.
+and it is forgotten after 15 seconds without a key.
+
+After a wrong password you have to wait before you can try again: 2 seconds
+after each of the first two, then 5, 10, 20 and 40 seconds, and 60 seconds after
+every further one. The prompt counts the time down, and keys are ignored until
+then.
+
+Once it is unlocked, dcsaver prints how many attempts failed and when. The times
+of the latest 20 are kept, in memory only:
+
+```
+dcsaver: 2 failed attempts to unlock:
+  Fri 18 Dec  19:03:12
+  Fri 18 Dec  19:03:20
+```
 
 The password is checked by `unix_chkpwd`, a small program that comes with PAM and
 is found on most Linux distributions, so dcsaver needs no special rights. It only
@@ -117,7 +131,9 @@ It locks one terminal, not the whole session:
 - In tmux or screen, their own keys would get around the lock, so `--lock` does
   not start there. Let tmux lock its clients instead, with
   `set -g lock-command "dcsaver --lock"` in `~/.tmux.conf`. It then starts after
-  `lock-after-time`, or at once with `tmux lock-client`.
+  `lock-after-time`, or at once with `tmux lock-client`. tmux redraws the screen
+  right after unlocking; with `"dcsaver --lock; sleep 3"` you have time to read
+  the failed attempts.
 - It does not lock your desktop, your other terminals or other virtual consoles.
 - Over SSH it protects the session on the server. Someone at your computer can
   still close the connection.
