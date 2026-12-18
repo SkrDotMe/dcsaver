@@ -1,7 +1,7 @@
 # dcsaver
 
 A lightweight terminal screensaver for Linux, written in plain C. It shows the
-host name, or any text you give it, in large letters with nine animated themes,
+host name, or any text you give it, in large letters with twelve animated themes,
 and the user name, the date and the time below it. It works well over SSH and
 needs nothing but libc.
 
@@ -10,10 +10,11 @@ needs nothing but libc.
 | ![drift](screenshots/drift.png) | ![matrix](screenshots/matrix.png) | ![snow](screenshots/snow.png) |
 | ![fire](screenshots/fire.png) | ![stars, with a large clock](screenshots/only-clock.png) | ![life](screenshots/life.png) |
 | ![storm](screenshots/storm.png) | ![aquarium](screenshots/aquarium.png) | ![aurora, with load and uptime](screenshots/aurora.png) |
+| ![pond](screenshots/pond.png) | ![fireflies](screenshots/fireflies.png) | ![lanterns](screenshots/lanterns.png) |
 
 Screenshots from Windows Terminal. First row: `drift`, `matrix`, `snow`; second
 row: `fire`, `stars` with `--only-clock`, `life`; third row: `storm`, `aquarium`,
-`aurora` with `--load --uptime`.
+`aurora` with `--load --uptime`; fourth row: `pond`, `fireflies`, `lanterns`.
 
 ## Download
 
@@ -65,6 +66,9 @@ needs a terminal.
 | `storm` | rain and lightning |
 | `aquarium` | fish swim behind the letters |
 | `aurora` | northern lights |
+| `pond` | koi, water lilies and slow ripples |
+| `fireflies` | a meadow in a summer night |
+| `lanterns` | paper lanterns rise over a lake |
 
 | Option | |
 |---|---|
@@ -180,11 +184,11 @@ Measured for one minute per theme on x86-64 Ubuntu (WSL 2) with the text
 | CPU, percent of one core | 0.05-0.15 % | 0.07-0.20 % |
 | Wakeups per second | 5-10 | 5-10 |
 | Terminal output, `fire` | 17 KB/s | 49 KB/s |
-| Terminal output, other themes | 1-9 KB/s | 5-33 KB/s |
+| Terminal output, other themes | 1-9 KB/s | 3-33 KB/s |
 | Memory | 2.1 MB | 2.2 MB |
 
 Your terminal emulator uses power to draw the output as well. For the least work
-at both ends, choose `aquarium` or lower the frame rate, for example `-f 4`. Use
+at both ends, choose `fireflies` or lower the frame rate, for example `-f 4`. Use
 `dcsaver -s -d 60` to measure your own setup.
 
 How it gets there:

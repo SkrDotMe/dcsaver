@@ -28,7 +28,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION     "1.7.0"
+#define VERSION     "1.8.0"
 #define MAX_COLS    512
 #define MAX_ROWS    200
 #define MAX_CELLS   (MAX_COLS * MAX_ROWS)
@@ -1281,6 +1281,53 @@ static void draw_prompt(void)
  * overlay(). To stay light, as few cells as possible should change per frame.
  */
 
+/* A wave like a sine, from -256 to 256; 1024 is the whole circle. */
+static int wave(int a)
+{
+	int x = a & 511, v = x * (512 - x) / 256;
+	return a & 512 ? -v : v;
+}
+
+/* Set a pixel, if it is on the canvas. */
+static inline void plot(int x, int y, int color)
+{
+	if ((unsigned)x < (unsigned)cols && (unsigned)y < (unsigned)height)
+		canvas[y * cols + x] = color;
+}
+
+/* Like compose(), but without colors everything around the text becomes dots,
+ * because it could not be told from the letters. */
+static void compose_scene(void)
+{
+	if (color_mode != C_NONE) {
+		compose();
+		return;
+	}
+	for (int y = 0; y < height; y++)
+		for (int x = 0; x < cols; x++) {
+			uint8_t *c = &canvas[y * cols + x];
+			layer2[y * cols + x] = *c && !on_text(x, y);
+			if (!on_text(x, y))
+				*c = 0;
+		}
+	compose();
+	for (int y = 0; y < rows; y++)
+		for (int x = 0; x < cols; x++)
+			if (layer2[y * 2 * cols + x] | layer2[(y * 2 + 1) * cols + x])
+				overlay(x, y, '.', INFO_COLOR);
+}
+
+/* Stars in the empty cells of the uppermost rows. They twinkle now and then,
+ * between two colors. */
+static void night_sky(int nrows, int color)
+{
+	for (int i = 0; i < cols * nrows / 50; i++) {
+		uint32_t h = hash(i + 77);
+		int bright = (tick + h % 256) / (unsigned)(fps * 4) % 5 == 0;
+		overlay(h % cols, (h >> 12) % nrows, '.', color + bright);
+	}
+}
+
 /* --- drift: bounces around and changes color at every edge --- */
 
 #define HUES  96
@@ -2031,13 +2078,6 @@ enum { NIGHT_STAR = 1, CURTAIN = NIGHT_STAR + 2,
 static uint8_t curtain[CURTAIN_GLOW][CURTAIN_STEPS]; /* palette indexes */
 static int aurora_start; /* so that it is not the same every time */
 
-/* A wave like a sine, from -256 to 256; 1024 is the whole circle. */
-static int wave(int a)
-{
-	int x = a & 511, v = x * (512 - x) / 256;
-	return a & 512 ? -v : v;
-}
-
 static void aurora_init(void)
 {
 	static const struct rgb tints[CURTAIN_STEPS] = {
@@ -2113,11 +2153,404 @@ static void aurora_step(void)
 	FOR_TEXT(x, y, p)
 		canvas[p] = FROST + y * FROST_LEVELS / text_h;
 	compose();
-	for (int i = 0; i < cols * rows / 50; i++) {
-		uint32_t h = hash(i + 77);
-		int bright = (tick + h % 256) / (unsigned)(fps * 4) % 5 == 0;
-		overlay(h % cols, (h >> 12) % rows, '.', NIGHT_STAR + bright);
+	night_sky(rows, NIGHT_STAR);
+}
+
+/* --- pond: koi and water lilies, seen from above --- */
+
+#define MAX_KOI      12
+#define KOI_LENGTH   8
+#define MAX_PADS     14
+#define MAX_RINGS    6
+#define RING_LEVELS  4
+#define JADE_LEVELS  6
+enum { JADE = 1, RING = JADE + JADE_LEVELS, KOI_ORANGE = RING + RING_LEVELS,
+       KOI_WHITE, KOI_GOLD, KOI_TAIL, PAD, PAD_RIM, PETAL };
+
+/* The body of a koi is the path that its head took, so it bends by itself. */
+static struct koi {
+	int x, y, speed; /* in 1/256 pixels */
+	int angle, turn; /* 1024 is the whole circle */
+	const char *coat;
+	int16_t path[KOI_LENGTH][2];
+} koi[MAX_KOI];
+static struct { int x, y, r, notch, flower, phase; } pads[MAX_PADS];
+static struct { int x, y, age, end; } rings[MAX_RINGS];
+static int nkoi, npads, next_ring;
+
+static void pond_init(void)
+{
+	static const char *const coats[] = { "OWOOWOTT", "WOWWOWTT", "GGGGGGTT",
+					     "OOOWOOTT", "WWOOWWTT" };
+
+	text_gradient(JADE, JADE_LEVELS, RGB(225, 250, 235), RGB(90, 185, 165));
+	palette[RING]       = RGB(0, 60, 80);
+	palette[RING + 1]   = RGB(0, 90, 115);
+	palette[RING + 2]   = RGB(0, 130, 160);
+	palette[RING + 3]   = RGB(90, 175, 200);
+	palette[KOI_ORANGE] = RGB(255, 110, 35);
+	palette[KOI_WHITE]  = RGB(245, 235, 225);
+	palette[KOI_GOLD]   = RGB(255, 200, 70);
+	palette[KOI_TAIL]   = RGB(175, 95, 60);
+	palette[PAD]        = RGB(15, 105, 40);
+	palette[PAD_RIM]    = RGB(45, 150, 45);
+	palette[PETAL]      = RGB(255, 165, 200);
+	palette[INFO_COLOR] = RGB(105, 170, 160);
+	center_text();
+
+	nkoi = clamp(cols * rows / 380, 2, MAX_KOI);
+	for (int i = 0; i < nkoi; i++) {
+		struct koi *k = &koi[i];
+		k->x = rnd(cols) * 256;
+		k->y = rnd(height) * 256;
+		k->speed = 45 + rnd(50);
+		k->angle = rnd(1024);
+		k->turn = 0;
+		k->coat = coats[rnd(ARRAY_LEN(coats))];
+		for (int s = 0; s < KOI_LENGTH; s++) {
+			k->path[s][0] = k->x >> 8;
+			k->path[s][1] = k->y >> 8;
+		}
 	}
+	npads = clamp(cols * rows / 420, 1, MAX_PADS);
+	for (int i = 0; i < npads; i++) {
+		pads[i].r = 2 + rnd(clamp(height / 14, 1, 4));
+		for (int try = 0, free = 0; try < 20 && !free; try++) {
+			pads[i].x = rnd(cols);
+			pads[i].y = rnd(height);
+			free = 1;
+			for (int k = 0; k < i; k++) {
+				int dx = pads[i].x - pads[k].x;
+				int dy = pads[i].y - pads[k].y;
+				int d = pads[i].r + pads[k].r + 4;
+				free &= dx * dx + dy * dy > d * d;
+			}
+		}
+		pads[i].notch = rnd(4);
+		pads[i].flower = !rnd(3);
+		pads[i].phase = rnd(1024);
+	}
+	memset(rings, 0, sizeof(rings));
+	next_ring = fps;
+}
+
+static void swim(struct koi *k)
+{
+	int x = k->x >> 8, y = k->y >> 8, margin = 5;
+
+	if (x < margin || x >= cols - margin || y < margin ||
+	    y >= height - margin) {
+		/* turn to the side on which the middle of the pond is */
+		int side = wave(k->angle + 256) * (height / 2 - y) -
+			   wave(k->angle) * (cols / 2 - x);
+		k->turn = side > 0 ? 14 : -14;
+	} else if (!rnd(fps * 2)) {
+		k->turn = (int)rnd(15) - 7;
+	}
+	k->angle = (k->angle + k->turn) & 1023;
+	k->x += wave(k->angle + 256) * k->speed / 256;
+	k->y += wave(k->angle) * k->speed / 256;
+	x = k->x >> 8;
+	y = k->y >> 8;
+	if (x == k->path[0][0] && y == k->path[0][1])
+		return;
+	memmove(k->path[1], k->path[0], sizeof(k->path) - sizeof(k->path[0]));
+	k->path[0][0] = x;
+	k->path[0][1] = y;
+}
+
+static void draw_koi(const struct koi *k)
+{
+	for (int s = KOI_LENGTH - 1; s >= 0; s--) {
+		int x = k->path[s][0], y = k->path[s][1];
+		int next = s ? s - 1 : 1;
+		int color = k->coat[s] == 'O' ? KOI_ORANGE :
+			    k->coat[s] == 'W' ? KOI_WHITE :
+			    k->coat[s] == 'G' ? KOI_GOLD : KOI_TAIL;
+		plot(x, y, color);
+		if (s < 1 || s > 4)
+			continue;
+		/* the middle of the body is two pixels wide */
+		if (k->path[next][0] != x)
+			plot(x, y + 1, color);
+		else
+			plot(x + 1, y, color);
+	}
+}
+
+static void draw_ring(int cx, int cy, int r, int color)
+{
+	for (int x = r, y = 0, e = 1 - r; x >= y; y++) {
+		for (int i = 0; i < 4; i++) {
+			int sx = i & 1 ? 1 : -1, sy = i & 2 ? 1 : -1;
+			plot(cx + sx * x, cy + sy * y, color);
+			plot(cx + sx * y, cy + sy * x, color);
+		}
+		e += e < 0 ? 2 * y + 3 : 2 * (y - x--) + 5;
+	}
+}
+
+static void draw_pad(int i)
+{
+	/* they rock a little, and a slow current takes all of them along */
+	int r = pads[i].r, current = tick / (unsigned)(fps * 12);
+	int cx = (pads[i].x + r + current) % (cols + 2 * r) - r +
+		 wave(pads[i].phase + tick / 3) * 2 / 256;
+	int cy = pads[i].y + wave(pads[i].phase * 3 + tick / 4) * 2 / 256;
+
+	for (int y = -r; y <= r; y++) {
+		for (int x = -r; x <= r; x++) {
+			int d = x * x + y * y, a = x, b = y;
+			if (d > r * r + r / 2)
+				continue;
+			/* the notch that every lily pad has */
+			if (pads[i].notch & 1) {
+				a = y;
+				b = x;
+			}
+			if (pads[i].notch & 2)
+				a = -a;
+			if (a > 0 && abs(b) * 2 < a)
+				continue;
+			plot(cx + x, cy + y, d > (r - 1) * (r - 1) ? PAD_RIM : PAD);
+		}
+	}
+	if (pads[i].flower) {
+		plot(cx, cy, KOI_WHITE);
+		plot(cx - 1, cy, PETAL);
+		plot(cx + 1, cy, PETAL);
+		plot(cx, cy - 1, PETAL);
+	}
+}
+
+static void pond_step(void)
+{
+	if (time_to_move())
+		move_text();
+	if (!next_ring--) {
+		next_ring = fps / 2 + rnd(fps * 2);
+		for (int i = 0; i < MAX_RINGS; i++) {
+			if (rings[i].end)
+				continue;
+			rings[i].x = rnd(cols);
+			rings[i].y = rnd(height);
+			rings[i].age = 0;
+			rings[i].end = 18 + rnd(18);
+			break;
+		}
+	}
+	for (int i = 0; i < MAX_RINGS; i++) {
+		int r = rings[i].age / 2, left = rings[i].end - rings[i].age;
+		if (!rings[i].end)
+			continue;
+		draw_ring(rings[i].x, rings[i].y, r, RING +
+			  clamp(left * RING_LEVELS / rings[i].end, 0,
+				RING_LEVELS - 1));
+		if (r > 4)
+			draw_ring(rings[i].x, rings[i].y, r - 4, RING);
+		if (++rings[i].age >= rings[i].end)
+			rings[i].end = 0;
+	}
+	for (int i = 0; i < nkoi; i++) {
+		swim(&koi[i]);
+		draw_koi(&koi[i]);
+	}
+	for (int i = 0; i < npads; i++)
+		draw_pad(i);
+	FOR_TEXT(x, y, p)
+		canvas[p] = JADE + y * JADE_LEVELS / text_h;
+	compose_scene();
+}
+
+/* --- fireflies: a meadow in a summer night --- */
+
+#define MAX_FLIES    50
+#define LIGHT_LEVELS 4
+#define DUSK_LEVELS  6
+enum { DUSK = 1, LIGHT = DUSK + DUSK_LEVELS, HALO = LIGHT + LIGHT_LEVELS,
+       GRASS, GRASS_TIP, MOON, MEADOW_STAR };
+
+static struct { int x, y, phase, pace; } flies[MAX_FLIES]; /* 1/256 pixels */
+static int nflies, moon_start;
+
+static void fireflies_init(void)
+{
+	text_gradient(DUSK, DUSK_LEVELS, RGB(215, 225, 245), RGB(95, 120, 185));
+	palette[LIGHT]       = RGB(90, 95, 10);
+	palette[LIGHT + 1]   = RGB(150, 160, 25);
+	palette[LIGHT + 2]   = RGB(215, 220, 60);
+	palette[LIGHT + 3]   = RGB(255, 255, 160);
+	palette[HALO]        = RGB(70, 75, 5);
+	palette[GRASS]       = RGB(10, 75, 40);
+	palette[GRASS_TIP]   = RGB(45, 125, 60);
+	palette[MOON]        = RGB(235, 228, 195);
+	palette[MEADOW_STAR]     = RGB(75, 80, 100);
+	palette[MEADOW_STAR + 1] = RGB(170, 175, 195);
+	palette[INFO_COLOR]  = RGB(125, 145, 190);
+	center_text();
+	moon_start = cols * 2 / 3 + rnd(cols / 4 + 1);
+	nflies = clamp(cols * rows / 110, 3, MAX_FLIES);
+	for (int i = 0; i < nflies; i++) {
+		flies[i].x = rnd(cols) * 256;
+		/* most of them stay low, near the grass */
+		flies[i].y = (height - 1 - rnd(height * 3 / 4 + 1) *
+			      (rnd(3) + 1) / 3) * 256;
+		flies[i].phase = rnd(1024);
+		flies[i].pace = 7 + rnd(7);
+	}
+}
+
+/* The crescent wanders over the sky in about half an hour. */
+static void draw_moon(void)
+{
+	int r = clamp(height / 11, 2, 7), way = cols + 4 * r;
+	int cx = (moon_start + (int)(tick / (unsigned)(fps * 15))) % way - 2 * r;
+	int cy = height / 7 + r / 2;
+
+	for (int y = -r; y <= r; y++)
+		for (int x = -r; x <= r; x++) {
+			int u = x - r / 2 - 1, v = y + r / 4;
+			if (x * x + y * y <= r * r + r / 2 &&
+			    u * u + v * v > r * r)
+				plot(cx + x, cy + y, MOON);
+		}
+}
+
+static void fireflies_step(void)
+{
+	if (time_to_move())
+		move_text();
+	draw_moon();
+	for (int i = 0; i < nflies; i++) {
+		int t = tick + flies[i].phase, x, y, light;
+
+		flies[i].x += wave(t * 5 + flies[i].phase) / 6 + wave(t * 2) / 8;
+		flies[i].y += wave(t * 4 + flies[i].phase * 3) / 12;
+		flies[i].x = clamp(flies[i].x, 0, cols * 256 - 1);
+		flies[i].y = clamp(flies[i].y, 0, height * 256 - 1);
+		/* each one breathes: a slow glow, and then a dark pause */
+		light = wave(t * flies[i].pace) * (LIGHT_LEVELS + 1) / 256;
+		if (light <= 0)
+			continue;
+		light = clamp(light, 1, LIGHT_LEVELS);
+		x = flies[i].x >> 8;
+		y = flies[i].y >> 8;
+		if (light >= 3) {
+			plot(x - 1, y, HALO);
+			plot(x + 1, y, HALO);
+			plot(x, y - 1, HALO);
+			plot(x, y + 1, HALO);
+		}
+		plot(x, y, LIGHT + light - 1);
+	}
+	FOR_TEXT(x, y, p)
+		canvas[p] = DUSK + y * DUSK_LEVELS / text_h;
+	compose_scene();
+
+	/* A breeze runs through the grass. */
+	for (int x = 0; x < cols; x++) {
+		uint32_t h = hash(x + 5);
+		int len = 1 + (int)(h % (rows / 7 + 1));
+		int lean = wave(x * 14 - (int)tick * 5) +
+			   wave(x * 5 + (int)tick * 2 + (int)(h >> 8) % 90);
+		if (!(h >> 16 & 3) || len >= rows)
+			continue;
+		for (int i = 0; i < len; i++)
+			overlay(x, rows - 1 - i, lean > 170 ? '/' :
+				lean < -170 ? '\\' : '|',
+				i < len - 1 || len == 1 ? GRASS : GRASS_TIP);
+	}
+	night_sky(rows / 2, MEADOW_STAR);
+}
+
+/* --- lanterns: paper lanterns rise over a lake --- */
+
+#define MAX_LANTERNS  36
+#define VIOLET_LEVELS  6
+enum { VIOLET = 1, PAPER = VIOLET + VIOLET_LEVELS, CANDLE = PAPER + 3, GLEAM,
+       GLEAM_FAR, LAKE, LAKE_STAR };
+
+/* x and y are in 1/16 pixels; the larger ones are closer */
+static struct { int x, y, size, phase; } lanterns[MAX_LANTERNS];
+static int nlanterns;
+
+static int lake_top(void)
+{
+	return height < 4 ? 2 : height * 4 / 5 & ~1; /* never 0 */
+}
+
+static void new_lantern(int i)
+{
+	lanterns[i].x = rnd(cols) * 16;
+	lanterns[i].y = lake_top() * 16 + rnd(height * 3);
+	lanterns[i].size = 1 + rnd(3);
+	lanterns[i].phase = rnd(1024);
+}
+
+static void lanterns_init(void)
+{
+	text_gradient(VIOLET, VIOLET_LEVELS, RGB(235, 225, 255),
+		      RGB(125, 115, 210));
+	palette[PAPER]     = RGB(165, 70, 25); /* far */
+	palette[PAPER + 1] = RGB(220, 105, 35);
+	palette[PAPER + 2] = RGB(250, 145, 45); /* near */
+	palette[CANDLE]    = RGB(255, 225, 140);
+	palette[GLEAM]     = RGB(140, 65, 20);
+	palette[GLEAM_FAR] = RGB(95, 45, 15);
+	palette[LAKE]      = RGB(25, 75, 125);
+	palette[LAKE_STAR]     = RGB(75, 80, 100);
+	palette[LAKE_STAR + 1] = RGB(170, 175, 195);
+	palette[INFO_COLOR] = RGB(160, 150, 215);
+	center_text();
+	nlanterns = clamp(cols * rows / 130, 3, MAX_LANTERNS);
+	for (int i = 0; i < nlanterns; i++) {
+		new_lantern(i);
+		lanterns[i].y = rnd(lake_top() + 1) * 16;
+	}
+}
+
+static void lanterns_step(void)
+{
+	int top = lake_top(), ripples = cols * (rows - top / 2) / 14;
+
+	if (time_to_move())
+		move_text();
+	for (int i = 0; i < nlanterns; i++) {
+		int size = lanterns[i].size, sway, x, y, depth;
+
+		lanterns[i].y -= 1 + size;
+		sway = wave((int)tick * 3 + lanterns[i].phase) * size / 256;
+		lanterns[i].x += 1;
+		x = (lanterns[i].x >> 4) + sway;
+		y = lanterns[i].y >> 4;
+		if (y < -size - 1) {
+			new_lantern(i);
+			continue;
+		}
+		if (y >= top)
+			continue; /* not lit yet */
+		for (int v = 0; v <= size; v++)
+			for (int u = 0; u < size; u++)
+				if (y - size + v < top)
+					plot(x + u, y - size + v, v == size ?
+					     CANDLE : PAPER + size - 1);
+
+		/* the water mirrors it, broken by the waves */
+		depth = (top - y) * (height - top) / top;
+		x += wave((int)tick * 9 + depth * 200) > 90;
+		for (int u = 0; u < size; u++)
+			plot(x + u, top + depth, size > 1 ? GLEAM : GLEAM_FAR);
+	}
+	FOR_TEXT(x, y, p)
+		canvas[p] = VIOLET + y * VIOLET_LEVELS / text_h;
+	compose_scene();
+
+	for (int i = 0; i < ripples; i++) {
+		uint32_t h = hash(i * 64 + (tick + i * 11) / (unsigned)(fps * 5));
+		overlay(h % cols, top / 2 + (h >> 12) % (rows - top / 2),
+			h >> 28 & 1 ? '~' : '-', LAKE);
+	}
+	night_sky(top / 2, LAKE_STAR);
 }
 
 static const struct theme {
@@ -2143,6 +2576,12 @@ static const struct theme {
 	  8, 90, aquarium_init, aquarium_step },
 	{ "aurora", "northern lights",
 	  5, 90, aurora_init, aurora_step },
+	{ "pond", "koi, water lilies and slow ripples",
+	  8, 90, pond_init, pond_step },
+	{ "fireflies", "a meadow in a summer night",
+	  8, 90, fireflies_init, fireflies_step },
+	{ "lanterns", "paper lanterns rise over a lake",
+	  6, 90, lanterns_init, lanterns_step },
 };
 #define NTHEMES  ARRAY_LEN(themes)
 
@@ -2431,7 +2870,7 @@ static void usage(void)
 	       "The variable DCSAVER_OPTS can hold options that are always used.\n\n"
 	       "Themes:\n");
 	for (int i = 0; i < NTHEMES; i++)
-		printf("  %-8s %s\n", themes[i].name, themes[i].about);
+		printf("  %-10s %s\n", themes[i].name, themes[i].about);
 }
 
 static int fail(const char *what, const char *arg)

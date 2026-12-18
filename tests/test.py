@@ -21,7 +21,7 @@ import time
 
 PROGRAM = os.path.abspath(sys.argv[1])
 THEMES = ["drift", "matrix", "snow", "fire", "stars", "life", "storm",
-          "aquarium", "aurora"]
+          "aquarium", "aurora", "pond", "fireflies", "lanterns"]
 ENV = {"TERM": "xterm-256color", "LANG": "C.UTF-8", "TZ": "UTC",
        "PATH": os.environ["PATH"], "USER": "tester"}
 END = b"\x1b[?7h\x1b[?25h\x1b[?1049l"
