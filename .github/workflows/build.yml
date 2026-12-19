@@ -11,7 +11,6 @@ permissions:
 
 jobs:
   test:
-    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -27,7 +26,7 @@ jobs:
 
   # A tag such as v1.7.0 publishes static binaries.
   binary:
-    if: github.server_url == 'https://github.com' && github.ref_type == 'tag'
+    if: github.ref_type == 'tag'
     needs: test
     strategy:
       matrix:
