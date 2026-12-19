@@ -28,7 +28,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION     "1.8.0"
+#define VERSION     "1.9.0"
 #define MAX_COLS    512
 #define MAX_ROWS    200
 #define MAX_CELLS   (MAX_COLS * MAX_ROWS)
@@ -41,6 +41,7 @@
 #define SYNC_MIN    512   /* smaller frames are sent without sync markers */
 #define TIMER_SLACK 20000000 /* ns, lets the kernel merge our wakeups */
 #define MOVE_PERIOD 60    /* s between moves of the text, against burn-in */
+#define NOTICE_TIME 5     /* s to tell whether the L key locked it */
 #define PROMPT_TIME 15    /* s until an unfinished password is forgotten */
 #define MAX_FAILED  20    /* failed attempts whose times are remembered */
 
@@ -1056,6 +1057,8 @@ static char secret[256];               /* what has been typed */
 static int secret_len;
 static const char *lock_error;         /* shown until retry_at */
 static int64_t prompt_until, retry_at;
+static char notice[80];                /* shown until notice_until */
+static int64_t notice_until;
 static time_t failed_at[MAX_FAILED];   /* the latest ones, as a ring */
 static unsigned failed;                /* all of them */
 
@@ -1128,8 +1131,7 @@ static const char *init_lock(void)
 	int fd, result;
 
 	if (((e = getenv("TMUX")) && *e) || ((e = getenv("STY")) && *e))
-		return "the keys of tmux and screen would get around it; "
-		       "see \"Locking\" in the README";
+		return "the keys of tmux and screen would get around it";
 	if (!*login)
 		return "your account is not in /etc/passwd";
 	for (int i = 0; i < ARRAY_LEN(checkers) && !checker; i++)
@@ -1163,6 +1165,21 @@ static const char *init_lock(void)
 	if (mlock(secret, sizeof(secret)) < 0)
 		return "cannot lock memory";
 	return NULL;
+}
+
+/* Lock it while it runs, and tell whether that worked. */
+static void lock_now(void)
+{
+	const char *reason;
+
+	find_user();
+	reason = init_lock();
+	locked = !reason;
+	if (locked)
+		snprintf(notice, sizeof(notice), " Locked, ends with your password ");
+	else
+		snprintf(notice, sizeof(notice), " Not locked: %s ", reason);
+	notice_until = mono_us() + NOTICE_TIME * 1000000;
 }
 
 static void forget_secret(void)
@@ -1220,6 +1237,7 @@ static void type_secret(const char *b, ssize_t n)
 
 	if (now < retry_at)
 		return;
+	notice_until = 0;
 	prompt_until = now + PROMPT_TIME * 1000000;
 	if (*b == '\033') { /* Esc, or a key that has no character */
 		if (n == 1)
@@ -1245,13 +1263,25 @@ static void type_secret(const char *b, ssize_t n)
 	}
 }
 
-/* The prompt covers the theme near the bottom while it is needed. */
+/* Write a message over the theme near the bottom. */
+static void draw_message(const char *s, int len)
+{
+	uint32_t *c = back + (rows - 1 - (rows > 6)) * cols +
+		      clamp((cols - len) / 2, 0, cols);
+
+	for (int i = 0; i < len && i < cols; i++)
+		c[i] = s[i] == ' ' ? BLANK : CELL(s[i], canon[INFO_COLOR], 0);
+}
+
+/* The prompt is there while it is needed. */
 static void draw_prompt(void)
 {
 	char line[64];
-	int len, stars = 0, x, y = rows - 1 - (rows > 6);
+	int len, x, stars = 0;
 	int64_t now = mono_us();
 
+	if (now < notice_until)
+		draw_message(notice, (int)strlen(notice));
 	if (!prompt_until)
 		return;
 	if (now >= prompt_until) {
@@ -1267,10 +1297,9 @@ static void draw_prompt(void)
 	else
 		len = snprintf(line, sizeof(line), " Password: %.*s ", stars,
 			       "********************************");
-	x = clamp((cols - len) / 2, 0, cols);
-	for (int i = len > cols ? len - cols : 0; i < len; i++, x++)
-		back[y * cols + x] = line[i] == ' ' ? BLANK :
-			CELL(line[i], canon[INFO_COLOR], 0);
+	/* if it is too long, the end matters more */
+	x = len > cols ? len - cols : 0;
+	draw_message(line + x, len - x);
 }
 
 /* ----------------------------------------------------------------- themes */
@@ -2635,8 +2664,7 @@ static void draw_frame(void)
 	memset(canvas, 0, cols * height);
 	themes[theme].step();
 	draw_info();
-	if (locked)
-		draw_prompt();
+	draw_prompt();
 	tick++;
 }
 
@@ -2715,8 +2743,8 @@ static void leave_terminal(void)
 	close(tty);
 }
 
-/* Any key ends the program, except left and right, which switch themes. If it
- * is locked, the other keys are for the password. */
+/* Any key ends the program, except left and right, which switch themes, and L,
+ * which locks it. Then the other keys are for the password. */
 static void read_keys(void)
 {
 	char b[64];
@@ -2733,6 +2761,10 @@ static void read_keys(void)
 	if (locked && n > 0) {
 		type_secret(b, n);
 		explicit_bzero(b, sizeof(b));
+		return;
+	}
+	if (n > 0 && (b[0] == 'l' || b[0] == 'L')) {
+		lock_now(); /* and ignore what came with it */
 		return;
 	}
 	quit = 1;
@@ -2797,8 +2829,11 @@ static void run(int64_t duration, int64_t cycle)
 		p.events = POLLIN | (out_len ? POLLOUT : 0);
 		p.revents = 0;
 		if (ppoll(&p, 1, wait, &unblocked) > 0) {
-			if (p.revents & POLLIN)
+			if (p.revents & POLLIN) {
 				read_keys();
+				if (locked) /* time must not open it */
+					end = INT64_MAX;
+			}
 			else if (p.revents & (POLLHUP | POLLERR | POLLNVAL))
 				quit = 1;
 			if (p.revents & POLLOUT)
@@ -2845,7 +2880,7 @@ static void usage(void)
 	printf("Usage: dcsaver [options] [text...]\n"
 	       "Show the host name, or the given text, as a terminal screensaver, with the\n"
 	       "user name, the date and the time below it.\n"
-	       "Any key ends it; left and right switch themes.\n\n"
+	       "Any key ends it; left and right switch themes, and L locks it.\n\n"
 	       "  -t, --theme NAME     theme, or \"random\" (the default)\n"
 	       "  -c, --cycle MIN      switch to the next theme every MIN minutes\n"
 	       "  -f, --fps N          frames per second, 1-30 (default: 6-10 by theme);\n"
@@ -3129,7 +3164,8 @@ int main(int argc, char **argv)
 	if (locked) {
 		const char *reason = init_lock();
 		if (reason) {
-			fprintf(stderr, "dcsaver: cannot lock: %s\n", reason);
+			fprintf(stderr, "dcsaver: cannot lock: %s\n"
+				"See \"Locking\" in the README.\n", reason);
 			return 1;
 		}
 	}
