@@ -236,6 +236,12 @@ for name in "TMUX", "STY":
     result = run("--lock", env={name: "x"})
     check("does not lock with " + name, result.returncode == 1 and
           "cannot lock" in result.stderr, result)
+    for key in b"l", b"L":
+        session = Session((80, 24), ["-t", "drift", "x"], {name: "x"}).read(0.5)
+        os.write(session.fd, key)
+        told = "Not locked: the keys of tmux" in session.read(0.5).screen()
+        check("%s tells that it does not lock with %s" % (key, name),
+              told and session.finish() == 0, session.screen())
 
 print("%d failed" % failures if failures else "all passed")
 sys.exit(failures > 0)

@@ -1,4 +1,4 @@
-.TH DCSAVER 1 2026-12-18 "dcsaver 1.8.0" "User Commands"
+.TH DCSAVER 1 2026-12-19 "dcsaver 1.9.0" "User Commands"
 .SH NAME
 dcsaver \- lightweight terminal screensaver
 .SH SYNOPSIS
@@ -11,7 +11,10 @@ shows the host name, or the given
 .IR text ,
 in large letters with an animated theme, and the user name, the date and the
 time below it.
-Any key ends it, and the left and right arrow keys switch themes.
+Any key ends it, except that the left and right arrow keys switch themes and
+.B L
+locks it, see
+.BR LOCKING .
 .PP
 It is made to use little power and to work well over SSH.
 To start it directly with
@@ -124,8 +127,16 @@ Paper lanterns rise over a lake.
 .SH LOCKING
 With
 .BR \-\-lock ,
+or after pressing
+.B L
+or
+.B l
+while it runs,
 .B dcsaver
 ends only when you type the password of your user account and press Enter.
+After the key, a message at the bottom tells whether it worked, and
+.B \-\-duration
+no longer ends it.
 Esc clears what you have typed.
 The wait after a wrong password grows from 2 to 60 seconds.
 After unlocking,
