@@ -88,6 +88,7 @@ start dcsaver directly, because it needs a terminal.
 | `--uptime` | also show how long the machine has been running |
 | `--cpu` | also show how much CPU dcsaver itself uses |
 | `--color MODE` | `auto`, `true`, `256`, `16` or `none` |
+| `--palette NAME` | the colors of `drift`, `stars` and `life`, see [Colors](#colors) |
 | `--ascii` | do not use block characters |
 | `--unicode` | use block characters whatever the locale is |
 | `-h`, `--help` | show the help |
@@ -121,6 +122,24 @@ export DCSAVER_OPTS="-t aurora --load --uptime"
 
 Words can be quoted as in the shell. Options on the command line come later and
 win, and `DCSAVER_OPTS= dcsaver` ignores the defaults once.
+
+### Colors
+
+`drift`, `stars` and `life` can take their colors from the themes that the dc programs
+share, for example `--palette nord`; `dcsaver --help` lists them. The other themes show
+something that has colors of its own, such as fire or fish, and do not change. The
+background is always black.
+
+If you make the optional file `~/.config/dc/config`, all dc programs that know it use
+its settings, and dcsaver takes the palette from the theme there:
+
+```ini
+theme = nord
+color = auto         # or none, 16, 256, true
+ascii = no
+```
+
+Options go before it: `--palette default` brings the original colors back.
 
 ### Starting it automatically
 

@@ -7,7 +7,7 @@ BASHDIR ?= $(PREFIX)/share/bash-completion/completions
 ALL_CFLAGS  = -std=gnu11 -Wall -Wextra -fstack-protector-strong $(CFLAGS)
 ALL_LDFLAGS = -Wl,-z,relro,-z,now $(LDFLAGS)
 
-dcsaver: dcsaver.c
+dcsaver: dcsaver.c dckit.h
 	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) $(ALL_LDFLAGS) -o $@ $<
 
 # A binary that runs on any Linux with the same processor architecture.

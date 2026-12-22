@@ -10,6 +10,9 @@ _dcsaver()
 	-t|--theme)
 		words="random $("$1" --help 2>/dev/null |
 			sed -n '/^Themes:/,$ s/^  \([a-z]*\) .*/\1/p')" ;;
+	--palette)
+		words=$("$1" --help 2>/dev/null |
+			sed -n '/^Palettes:/,$ s/^  //p' | tr -d ,) ;;
 	--color)
 		words="auto true 256 16 none" ;;
 	-c|--cycle|-f|--fps|-d|--duration)
