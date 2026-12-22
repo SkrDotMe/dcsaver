@@ -16,6 +16,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 
@@ -211,6 +212,31 @@ for name, args, env, good in [
             break
     else:
         check(name, True)
+# colors shared by the dc programs
+with tempfile.TemporaryDirectory() as home:
+    os.mkdir(home + "/dc")
+    env = {"XDG_CONFIG_HOME": home, "COLORTERM": "truecolor"}
+    plain = {}
+    for theme in "drift", "stars", "life", "fire":
+        plain[theme] = show("-t", theme, "hello", env=env)[0].colors
+    with open(home + "/dc/config", "w") as f:
+        f.write("theme = nord\n")
+    for theme in "drift", "stars", "life":
+        session, status = show("-t", theme, "hello", env=env)
+        check("shared colors in " + theme, status == 0 and
+              not any("8;2;140;153;179" in x for x in plain[theme]) and
+              any("8;2;140;153;179" in x for x in session.colors), session.colors)
+    session, status = show("-t", "fire", "hello", env=env)
+    check("fire keeps its colors", status == 0 and
+          any("8;2;215;135;60" in x for x in session.colors))
+    session, status = show("-t", "drift", "--palette", "default", "hello", env=env)
+    check("--palette goes first", status == 0 and
+          any("8;2;150;150;150" in x for x in session.colors))
+    with open(home + "/dc/config", "w") as f:
+        f.write("theme = snow\ncolor = 256\n")
+    session, status = show("-t", "stars", "hello", env=env)
+    check("shared color mode", status == 0 and any("8;5;" in x for x in session.colors)
+          and not any("8;2;" in x for x in session.colors))
 session, status = show("-t", "snow", "--ascii", "hello")
 check("--ascii", status == 0 and session.screen().isascii())
 for words in "a\x1b]0;x\x07", "\u20ac\U0001f600", "\x9b31m", "\xc5\xc4\xd6":
@@ -224,7 +250,7 @@ version = run("--version").stdout.split()[-1]
 check("the manual is up to date", version in open(os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "../dcsaver.1")).readline())
 for args in (["-t", "x"], ["-f", "0"], ["-f", "31"], ["-c", "x"], ["-d", ""],
-             ["--color", "red"], ["--bogus"], ["--only-clock", "text"],
+             ["--color", "red"], ["--palette", "x"], ["--bogus"], ["--only-clock", "text"],
              ["--lock", "-d", "5"]):
     result = run(*args)
     check("rejects " + " ".join(args), result.returncode == 2 and

@@ -76,6 +76,14 @@ itself uses, as a percentage of one core.
 .BI \-\-color " MODE"
 .BR auto ", " true ", " 256 ", " 16 " or " none .
 .TP
+.BI \-\-palette " NAME"
+The colors of
+.BR drift ", " stars " and " life ,
+such as
+.BR nord ;
+.B \-\-help
+lists them.
+.TP
 .B \-\-ascii
 Do not use block characters.
 .TP
@@ -174,6 +182,17 @@ Block characters are used if the locale is UTF\-8.
 .TP
 .B TZ
 The time zone.
+.SH FILES
+.TP
+.I ~/.config/dc/config
+Optional settings shared by the dc programs:
+.B theme
+is the palette,
+.B color
+is none, 16, 256 or true, and
+.B ascii
+is yes or no.
+Options go before it.
 .SH EXIT STATUS
 0 on success, 1 if there is no terminal or it cannot be locked, 2 if the
 options are wrong.

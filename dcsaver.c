@@ -28,6 +28,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#define DCKIT_IMPLEMENTATION
+#include "dckit.h"
+
 #define VERSION     "1.9.1"
 #define MAX_COLS    512
 #define MAX_ROWS    200
@@ -548,6 +551,35 @@ static const struct rgb ansi16[16] = {
 	{ 85, 85, 85 },    { 255, 85, 85 },  { 85, 255, 85 },  { 255, 255, 85 },
 	{ 85, 85, 255 },   { 255, 85, 255 }, { 85, 255, 255 }, { 255, 255, 255 },
 };
+
+static const struct dk_theme *colors; /* chosen by the user, or NULL */
+static struct dk_config shared;       /* settings of all dc programs */
+
+/* A color of the chosen colors, or else the one given. The background is always
+ * black, so light colors are turned around. */
+static struct rgb dye(int role, struct rgb own)
+{
+	uint32_t c;
+
+	if (!colors)
+		return own;
+	c = colors->c[role];
+	if (colors->kind == DK_LIGHT) {
+		if (role == DK_BRIGHT)
+			c = colors->c[DK_BG];
+		else if (role == DK_LINE)
+			c = dk_mix(colors->c[DK_DIM], 0, 0.5);
+		else
+			c = dk_mix(c, colors->c[DK_BG], 0.25);
+	}
+	return RGB(c >> 16 & 255, c >> 8 & 255, c & 255);
+}
+
+static struct rgb blend(struct rgb a, struct rgb b, int i, int n)
+{
+	return RGB(a.r + (b.r - a.r) * i / n, a.g + (b.g - a.g) * i / n,
+		   a.b + (b.b - a.b) * i / n);
+}
 
 /* Fill n palette entries from `first` with a blend of two colors. */
 static void gradient(int first, int n, struct rgb a, struct rgb b)
@@ -1482,9 +1514,18 @@ static void drift_init(void)
 		int v[4] = { 70, up, 255, 325 - up };
 		const uint8_t *o = order[h >> 8];
 		palette[1 + i] = RGB(v[o[0]], v[o[1]], v[o[2]]);
+		if (colors) {
+			static const uint8_t around[6] = {
+				DK_S1, DK_S2, DK_S5, DK_S6, DK_S4, DK_S3
+			};
+			int k = i * 6 / HUES;
+			palette[1 + i] = blend(dye(around[k], palette[0]),
+					       dye(around[(k + 1) % 6], palette[0]),
+					       i % (HUES / 6), HUES / 6);
+		}
 	}
-	palette[1 + HUES] = RGB(255, 255, 255);
-	palette[INFO_COLOR] = RGB(150, 150, 150);
+	palette[1 + HUES] = dye(DK_BRIGHT, RGB(255, 255, 255));
+	palette[INFO_COLOR] = dye(DK_DIM, RGB(150, 150, 150));
 	move_text();
 	drift.dx = rnd(2) ? 1 : -1;
 	drift.dy = rnd(2) ? 1 : -1;
@@ -1850,10 +1891,13 @@ static void new_star(struct star *s, int z)
 
 static void stars_init(void)
 {
-	gradient(STAR, STAR_LEVELS, RGB(80, 80, 105), RGB(255, 255, 255));
-	text_gradient(HULL, HULL_LEVELS, RGB(175, 140, 255), RGB(60, 120, 255));
-	gradient(SHINE, GLINT, RGB(150, 170, 255), RGB(255, 255, 255));
-	palette[INFO_COLOR] = RGB(135, 135, 215);
+	gradient(STAR, STAR_LEVELS, dye(DK_LINE, RGB(80, 80, 105)),
+		 dye(DK_BRIGHT, RGB(255, 255, 255)));
+	text_gradient(HULL, HULL_LEVELS, dye(DK_ACCENT2, RGB(175, 140, 255)),
+		      dye(DK_ACCENT, RGB(60, 120, 255)));
+	gradient(SHINE, GLINT, dye(DK_ACCENT, RGB(150, 170, 255)),
+		 dye(DK_BRIGHT, RGB(255, 255, 255)));
+	palette[INFO_COLOR] = dye(DK_DIM, RGB(135, 135, 215));
 	center_text();
 	nstars = clamp(cols * rows / 32, 8, MAX_STARS);
 	for (int i = 0; i < nstars; i++)
@@ -1905,12 +1949,18 @@ static int life_frame;
 
 static void life_init(void)
 {
-	gradient(CELLS, 3, RGB(190, 255, 235), RGB(0, 200, 190));
-	gradient(CELLS + 2, AGES - 2, RGB(0, 200, 190), RGB(85, 45, 150));
+	struct rgb young = dye(DK_BRIGHT, RGB(190, 255, 235));
+	struct rgb grown = dye(DK_ACCENT, RGB(0, 200, 190)), old = RGB(85, 45, 150);
+
+	if (colors)
+		old = blend(dye(DK_ACCENT2, old), RGB(0, 0, 0), 1, 2);
+	gradient(CELLS, 3, young, grown);
+	gradient(CELLS + 2, AGES - 2, grown, old);
 	/* a clock has to be legible all the time */
-	palette[GHOST] = only_clock ? RGB(95, 95, 115) : RGB(50, 50, 62);
-	palette[SEED] = RGB(190, 255, 235);
-	palette[INFO_COLOR] = RGB(120, 140, 140);
+	palette[GHOST] = only_clock ? dye(DK_DIM, RGB(95, 95, 115)) :
+				      dye(DK_LINE, RGB(50, 50, 62));
+	palette[SEED] = young;
+	palette[INFO_COLOR] = dye(DK_DIM, RGB(120, 140, 140));
 	center_text();
 	life_frame = 0;
 }
@@ -2998,6 +3048,8 @@ static void print_stats(double time)
 
 static void usage(void)
 {
+	int n = dk_theme_count(), col = 0;
+
 	printf("Usage: dcsaver [options] [text...]\n"
 	       "Show the host name, or the given text, as a terminal screensaver, with the\n"
 	       "user name, the date and the time below it.\n"
@@ -3019,6 +3071,7 @@ static void usage(void)
 	       "      --uptime         show how long the machine has been running\n"
 	       "      --cpu            show the CPU use of dcsaver below the text\n"
 	       "      --color MODE     auto, true, 256, 16 or none (also: NO_COLOR)\n"
+	       "      --palette NAME   the colors of drift, stars and life; see the end\n"
 	       "      --ascii          do not use block characters\n"
 	       "      --unicode        use block characters whatever the locale is\n"
 	       "  -h, --help           show this help\n"
@@ -3027,6 +3080,17 @@ static void usage(void)
 	       "Themes:\n");
 	for (int i = 0; i < NTHEMES; i++)
 		printf("  %-10s %s\n", themes[i].name, themes[i].about);
+	printf("\nPalettes:\n");
+	for (int i = 0; i < n; i++) {
+		const char *s = dk_theme_get(i)->name;
+		int k = (int)strlen(s) + 2;
+
+		if (col + k > 76)
+			col = 0;
+		printf("%s%s%s", col ? " " : i ? "\n  " : "  ", s,
+		       i + 1 < n ? "," : "\n");
+		col += k;
+	}
 }
 
 static int fail(const char *what, const char *arg)
@@ -3056,6 +3120,10 @@ static void detect_terminal(void)
 	if (color_mode == C_AUTO) {
 		if (nc && *nc)
 			color_mode = C_NONE;
+		else if (shared.color >= 0)
+			color_mode = shared.color == 24 ? C_TRUE :
+				     shared.color == 8 ? C_256 :
+				     shared.color ? C_16 : C_NONE;
 		else if (ct && (!strcmp(ct, "truecolor") || !strcmp(ct, "24bit")))
 			color_mode = C_TRUE;
 		else if (strstr(term, "256color") || strstr(term, "direct") ||
@@ -3065,6 +3133,8 @@ static void detect_terminal(void)
 		else
 			color_mode = C_16;
 	}
+	if (utf8 < 0 && shared.ascii > 0)
+		utf8 = 0;
 	if (utf8 < 0) {
 		/* setlocale() would load locale files just to tell us this */
 		if (!loc || !*loc)
@@ -3077,13 +3147,20 @@ static void detect_terminal(void)
 
 static struct { int duration, cycle, stats; } opt;
 
+static void choose_colors(int i)
+{
+	const struct dk_theme *t = dk_theme_get(i);
+
+	colors = t && t->kind != DK_DEFAULT && t->kind != DK_TERMINAL ? t : NULL;
+}
+
 /* Returns the exit status if the program should end, or -1. The options can
  * come from DCSAVER_OPTS first and then from the command line, which wins. */
 static int parse_options(int argc, char **argv)
 {
 	enum { O_COLOR = 256, O_ASCII, O_UNICODE, O_NO_CLOCK, O_NO_DATE,
 	       O_NO_USER, O_CPU, O_ONLY_CLOCK, O_SECONDS, O_12H, O_LOAD,
-	       O_UPTIME };
+	       O_UPTIME, O_PALETTE };
 	static const struct option opts[] = {
 		{ "theme",    required_argument, NULL, 't' },
 		{ "cycle",    required_argument, NULL, 'c' },
@@ -3101,6 +3178,7 @@ static int parse_options(int argc, char **argv)
 		{ "uptime",   no_argument,       NULL, O_UPTIME },
 		{ "cpu",      no_argument,       NULL, O_CPU },
 		{ "color",    required_argument, NULL, O_COLOR },
+		{ "palette",  required_argument, NULL, O_PALETTE },
 		{ "ascii",    no_argument,       NULL, O_ASCII },
 		{ "unicode",  no_argument,       NULL, O_UNICODE },
 		{ "help",     no_argument,       NULL, 'h' },
@@ -3177,6 +3255,11 @@ static int parse_options(int argc, char **argv)
 				return fail("unknown color mode", optarg);
 			color_mode = i;
 			break;
+		case O_PALETTE:
+			if ((i = dk_theme_find(optarg)) < 0)
+				return fail("unknown palette", optarg);
+			choose_colors(i);
+			break;
 		case O_ASCII:
 		case O_UNICODE:
 			utf8 = c == O_UNICODE;
@@ -3246,6 +3329,8 @@ int main(int argc, char **argv)
 	if (!rng)
 		rng = 1;
 	theme = -1;
+	dk_load(&shared);
+	choose_colors(shared.theme);
 	if (env && *env) {
 		static char buf[1024], name[] = "DCSAVER_OPTS";
 		char *words[66] = { name };
