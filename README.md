@@ -187,11 +187,11 @@ Measured for one minute per theme on x86-64 Ubuntu (WSL 2) with the text
 
 | | 80x24 | 200x50 |
 |---|---|---|
-| CPU, percent of one core | 0.05-0.15 % | 0.07-0.20 % |
+| CPU, percent of one core | 0.04-0.07 % | 0.06-0.14 % |
 | Wakeups per second | 5-10 | 5-10 |
-| Terminal output, `fire` | 17 KB/s | 49 KB/s |
-| Terminal output, other themes | 1-9 KB/s | 3-33 KB/s |
-| Memory | 2.1 MB | 2.2 MB |
+| Terminal output, `fire` | 12 KB/s | 27 KB/s |
+| Terminal output, other themes | 1-6 KB/s | 3-20 KB/s |
+| Memory | 2.3 MB | 2.5 MB |
 
 Your terminal emulator uses power to draw the output as well. For the least work
 at both ends, choose `fireflies` or lower the frame rate, for example `-f 4`. Use
@@ -201,7 +201,9 @@ How it gets there:
 
 - One thread sleeps in `ppoll()` between frames and runs at 5 to 10 frames per
   second. The kernel may delay it by up to 20 ms to combine wakeups.
-- Only the cells that changed are sent, in a single write per frame.
+- Only the cells that changed are sent, in a single write per frame. They are
+  sorted by color and the cursor takes the shortest way between them, because
+  escape sequences take more bytes than the characters.
 - The themes are designed to change few cells. In `drift`, for example, the
   colors stay in place while the text moves over them, so only the edges of the
   letters are redrawn.

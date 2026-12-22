@@ -28,7 +28,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION     "1.9.0"
+#define VERSION     "1.9.1"
 #define MAX_COLS    512
 #define MAX_ROWS    200
 #define MAX_CELLS   (MAX_COLS * MAX_ROWS)
@@ -706,39 +706,134 @@ static void put_char(uint32_t c)
 	}
 }
 
-/* Queue the cells of back[] that differ from what the terminal shows. */
+/* Whether a cell can be printed without setting a color. */
+static int fits_pen(uint32_t cell)
+{
+	int fg = cell >> 16 & 255, bg = cell >> 24;
+
+	return color_mode == C_NONE ||
+	       ((!fg || fg == pen_fg) &&
+		(bg == pen_bg || (cell & 0xffff) == CH_FULL));
+}
+
+/* Move the cursor by n columns: C is to the right, D to the left. */
+static void put_step(int n, char direction)
+{
+	put_str("\033[");
+	if (n > 1)
+		put_num(n);
+	out[out_len++] = direction;
+}
+
+/* Move the cursor over the lines and columns between two cells. */
+static void step_cursor(int from, int to)
+{
+	int x = to % cols, at = from % cols, down = to / cols - from / cols;
+	size_t start = out_len;
+
+	if (!down && x > at && x - at <= 4) {
+		/* print what is there anyway, if that is not longer */
+		while (from < to && fits_pen(front[from]))
+			put_char(front[from++] & 0xffff);
+		if (from == to && out_len - start <= (x - at > 1 ? 4 : 3))
+			return;
+		out_len = start;
+	}
+	while (down--)
+		out[out_len++] = '\n';
+	if (!x && at)
+		out[out_len++] = '\r';
+	else if (x > at)
+		put_step(x - at, 'C');
+	else if (at - x > 4)
+		put_step(at - x, 'D');
+	else
+		for (; at > x; at--)
+			out[out_len++] = '\b';
+}
+
+/* Move the cursor to a cell in the shortest way. `from` is -1 if unknown. */
+static void move_cursor(int from, int to)
+{
+	int x = to % cols + 1, y = to / cols + 1, down = y - 1 - from / cols;
+	size_t start = out_len;
+
+	if (from >= 0 && down >= 0 && down <= 3) {
+		step_cursor(from, to);
+		if (out_len - start < 6u + (y > 9) + (y > 99) + (x > 9) + (x > 99))
+			return;
+		out_len = start;
+	}
+	put_str("\033[");
+	put_num(y);
+	if (x > 1) {
+		out[out_len++] = ';';
+		put_num(x);
+	}
+	out[out_len++] = 'H';
+}
+
+/*
+ * Queue the cells of back[] that differ from what the terminal shows. Escape
+ * sequences take most of the bytes, so cells with the same colors go together,
+ * beginning with those that the terminal has now.
+ */
 static void flush_frame(void)
 {
 	static const char sync_on[] = "\033[?2026h", sync_off[] = "\033[?2026l";
 	const size_t reserve = sizeof(sync_on) - 1;
+	/* the changed cells, as lists of those with the same pen; 0 ends them */
+	static int cell[MAX_CELLS + 1], next[MAX_CELLS + 1];
+	static struct { int first, last; } list[1 << 16]; /* by pen */
+	static uint16_t pens[1 << 16]; /* those in use, sorted */
+	uint8_t any_fg[256] = { 0 };
+	int n = 1, npens = 0, at = -1;
 
-	out_len = out_pos = reserve;
 	for (int y = 0; y < rows; y++) {
-		uint32_t *b = back + y * cols, *f = front + y * cols;
-		int at = -1; /* column of the cursor, -1 = not in this row */
+		const uint32_t *b = back + y * cols, *f = front + y * cols;
 
 		if (!memcmp(b, f, cols * sizeof(*b)))
 			continue;
 		for (int x = 0; x < cols; x++) {
 			if (b[x] == f[x])
 				continue;
-			if (at < 0) {
-				put_str("\033[");
-				put_num(y + 1);
-				out[out_len++] = ';';
-				put_num(x + 1);
-				out[out_len++] = 'H';
-			} else if (at < x) {
-				put_str("\033[");
-				if (x - at > 1)
-					put_num(x - at);
-				out[out_len++] = 'C';
-			}
-			set_pen(b[x]);
-			put_char(b[x] & 0xffff);
-			f[x] = b[x];
-			at = x + 1;
+			cell[n++] = y * cols + x;
+			/* spaces go with any foreground on their background */
+			if (!any_fg[b[x] >> 24])
+				any_fg[b[x] >> 24] = b[x] >> 16 & 255;
 		}
+	}
+	for (int i = 1; i < n; i++) {
+		uint32_t c = back[cell[i]];
+		int fg = c >> 16 & 255, bg = c >> 24;
+		int pen = (bg ^ (pen_bg & 255)) << 8 |
+			  ((fg ? fg : any_fg[bg]) ^ (pen_fg & 255));
+
+		next[i] = 0;
+		if (list[pen].first) {
+			next[list[pen].last] = i;
+		} else {
+			int k = npens++;
+			for (; k && pens[k - 1] > pen; k--)
+				pens[k] = pens[k - 1];
+			pens[k] = pen;
+			list[pen].first = i;
+		}
+		list[pen].last = i;
+	}
+
+	out_len = out_pos = reserve;
+	for (int k = 0; k < npens; k++) {
+		for (int i = list[pens[k]].first; i; i = next[i]) {
+			int c = cell[i];
+			if (c != at)
+				move_cursor(at, c);
+			set_pen(back[c]);
+			put_char(back[c] & 0xffff);
+			front[c] = back[c];
+			at = (c + 1) % cols ? c + 1 : -1;
+		}
+		list[pens[k]].first = 0;
 	}
 	total_frames++;
 	if (out_len == reserve) {
@@ -798,6 +893,14 @@ static uint32_t split_cell(int upper, int lower)
 	return CELL(CH_UPPER, upper, lower);
 }
 
+/* Whether eight pixels in a row are background, as most of them are. */
+static inline int empty8(const uint8_t *p)
+{
+	uint64_t v;
+	memcpy(&v, p, sizeof(v));
+	return !v;
+}
+
 /* Convert the canvas into cells. */
 static void compose(void)
 {
@@ -808,6 +911,10 @@ static void compose(void)
 			int u, l;
 			if (!(up[x] | lo[x])) {
 				c[x] = BLANK;
+				while (x + 8 < cols && empty8(up + x + 1) &&
+				       empty8(lo + x + 1))
+					for (int i = 0; i < 8; i++)
+						c[++x] = BLANK;
 				continue;
 			}
 			u = canon[up[x]];
@@ -1641,9 +1748,12 @@ static void snow_step(void)
 		canvas[ny * cols + nx] = FLAKE + f->kind;
 	}
 
-	for (int i = 0; i < cols * height; i++)
+	for (int i = 0; i < cols * height; i++) {
 		if (layer[i])
 			canvas[i] = PILE;
+		else if (i + 8 < cols * height && empty8(layer + i + 1))
+			i += 8;
+	}
 	FOR_TEXT(x, y, p)
 		canvas[p] = ICE + y * ICE_LEVELS / text_h;
 	compose();
@@ -1815,11 +1925,22 @@ static int life_next(void)
 		const uint8_t *a = layer + (y ? y - 1 : height - 1) * cols;
 		const uint8_t *b = layer + y * cols;
 		const uint8_t *c = layer + (y + 1 < height ? y + 1 : 0) * cols;
+		/* the living in the columns to the left, here and to the right */
+		int left, here = !!a[cols - 1] + !!b[cols - 1] + !!c[cols - 1];
+		int right = !!a[0] + !!b[0] + !!c[0];
 		for (int x = 0; x < cols; x++) {
-			int l = x ? x - 1 : cols - 1, r = x + 1 < cols ? x + 1 : 0;
-			int n = !!a[l] + !!a[x] + !!a[r] + !!b[l] + !!b[r] +
-				!!c[l] + !!c[x] + !!c[r];
-			int age = b[x];
+			int r = x + 1 < cols ? x + 1 : 0, age = b[x], n;
+			left = here;
+			here = right;
+			right = !!a[r] + !!b[r] + !!c[r];
+			if (!(left | here | right) && x + 8 < cols &&
+			    empty8(a + x + 1) && empty8(b + x + 1) &&
+			    empty8(c + x + 1)) {
+				memset(layer2 + y * cols + x, 0, 8);
+				x += 7;
+				continue;
+			}
+			n = left + here + right - !!age;
 			if (n == 3 || (n == 2 && age))
 				age = age < AGES ? age + 1 : AGES;
 			else

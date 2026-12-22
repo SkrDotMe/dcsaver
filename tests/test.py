@@ -70,13 +70,18 @@ class Session:
     def parse(self, data):
         data = self.left + data
         while data:
-            escape = re.match(rb"\x1b\[([?0-9;]*)([HCJmhl])", data)
+            escape = re.match(rb"\x1b\[([?0-9;]*)([HCDJmhl])", data)
             if escape:
                 self.escape(escape[1].decode(), escape[2])
                 data = data[escape.end():]
             elif data[0] == 27:
                 assert len(data) < 40, data[:40]
                 break  # the rest has not arrived
+            elif data[0] in b"\n\r\b":
+                self.y += data[0] == 10
+                self.x = {10: self.x, 13: 0, 8: self.x - 1}[data[0]]
+                assert self.x >= 0 and self.y < self.rows, "outside"
+                data = data[1:]
             else:
                 size = 1 if data[0] < 0x80 else 2 if data[0] < 0xe0 else 3
                 if len(data) < size:
@@ -91,9 +96,11 @@ class Session:
 
     def escape(self, args, command):
         if command == b"H":
-            self.y, self.x = (int(n) - 1 for n in args.split(";"))
+            self.y, self.x = (int(n) - 1 for n in (args + ";1").split(";")[:2])
         elif command == b"C":
             self.x += int(args or 1)
+        elif command == b"D":
+            self.x -= int(args or 1)
         elif command == b"J":
             self.cells = {}
         elif command == b"m" and args != "0":
