@@ -37,6 +37,18 @@ This also installs the manual (`man dcsaver`) and the completion for bash.
 to other Linux machines with the same processor architecture. `make test` runs
 the tests and needs Python 3.
 
+### Optional: libraries for the debug build
+
+**You can skip this.** Building with `make`, installing and using dcsaver do not need it.
+Only `make debug`, a build for developers, uses AddressSanitizer and
+UndefinedBehaviorSanitizer, which look for memory errors. If the linker then says
+`cannot find libasan.so`, install them:
+
+| System | Command |
+|---|---|
+| Fedora, RHEL, Rocky, Alma | `sudo dnf install libasan libubsan` |
+| Debian, Ubuntu | `sudo apt install build-essential`, which has them |
+
 ## Usage
 
 ```sh
