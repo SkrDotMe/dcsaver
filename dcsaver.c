@@ -31,7 +31,7 @@
 #define DCKIT_IMPLEMENTATION
 #include "dckit.h"
 
-#define VERSION     "1.9.1"
+#define VERSION     "1.10.0"
 #define MAX_COLS    512
 #define MAX_ROWS    200
 #define MAX_CELLS   (MAX_COLS * MAX_ROWS)
@@ -3091,6 +3091,7 @@ static void usage(void)
 		       i + 1 < n ? "," : "\n");
 		col += k;
 	}
+	printf("or shared, the theme of all dc programs, which is used if none is given.\n");
 }
 
 static int fail(const char *what, const char *arg)
@@ -3256,9 +3257,9 @@ static int parse_options(int argc, char **argv)
 			color_mode = i;
 			break;
 		case O_PALETTE:
-			if ((i = dk_theme_find(optarg)) < 0)
+			if ((i = dk_choice_find(optarg)) == DK_NO_THEME)
 				return fail("unknown palette", optarg);
-			choose_colors(i);
+			choose_colors(dk_choice_theme(i));
 			break;
 		case O_ASCII:
 		case O_UNICODE:

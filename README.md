@@ -151,7 +151,7 @@ color = auto         # or none, 16, 256, true
 ascii = no
 ```
 
-Options go before it: `--palette default` brings the original colors back.
+This is the same as `--palette shared`. Other palettes go before it: `--palette default` brings the original colors back.
 
 ### Starting it automatically
 
