@@ -2,7 +2,7 @@
  * dckit.h - what the dc programs have in common: settings and color themes
  * SPDX-License-Identifier: MIT
  *
- * This file is copied into each program (see sync.sh), so nothing has to be
+ * This file is copied into each program (dcinstall --sync), so nothing has to be
  * installed and every program builds and runs alone. Include it anywhere, and
  * in one source file after #define DCKIT_IMPLEMENTATION. Needs only libc, and
  * _GNU_SOURCE defined before the first include.
@@ -18,7 +18,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define DCKIT_VERSION "0.2.0"
+#define DCKIT_VERSION "0.3.0"
 
 /* The roles of the colors in a theme. */
 enum {
@@ -74,15 +74,32 @@ void dk_own_path(char *out, size_t size, const char *program);
  * step, and keeps its permissions. Returns 0, or -1 and errno. */
 int dk_set(const char *path, const char *key, const char *value);
 
+/* Removes the lines with the key, if there are any. Returns as dk_set. */
+int dk_unset(const char *path, const char *key);
+
 /* The value of a key in a file. Returns 1 if the key is there. */
 int dk_get(const char *path, const char *key, char *out, size_t size);
 
 /*
- * Keeps a theme the user chose. It goes to the shared settings, unless they are
- * not in use or the program's own file (own) has a theme: then it goes there.
- * Returns 0 and in msg what to tell the user, or -1.
+ * What can be chosen as the theme of a program: the number of a theme, or
+ * DK_SHARED, which follows the shared settings and is what a program does if
+ * nothing has been chosen for it. These are for a menu that has "shared" first
+ * and then the themes.
  */
-int dk_save_theme(const char *own, const char *name, char *msg, size_t size);
+enum { DK_SHARED = -1, DK_NO_THEME = -2 };
+int dk_choice_find(const char *name);     /* also "shared"; or DK_NO_THEME */
+int dk_choice_own(const char *own);       /* what the program's own file says */
+int dk_choice_next(int choice, int step); /* step is 1 or -1; goes around */
+int dk_choice_theme(int choice);          /* the number of the theme to show */
+/* "nord", or "shared (nord)". Returns out. */
+const char *dk_choice_name(int choice, char *out, size_t size);
+/*
+ * Keeps the choice for this program only, or with for_all makes it the shared
+ * theme, which this program then follows too. If own is NULL the program keeps its
+ * own choice by itself, and only the shared one is written. Returns the choice then,
+ * and in msg what to tell the user; or DK_NO_THEME if it could not be saved.
+ */
+int dk_choice_save(const char *own, int choice, int for_all, char *msg, size_t size);
 
 int dk_color_bits(void);    /* what the terminal can show: 0, 4, 8 or 24 */
 int dk_256(uint32_t c);     /* nearest of the colors 16-255 */
@@ -397,7 +414,8 @@ int dk_get(const char *path, const char *key, char *out, size_t size)
 	return found;
 }
 
-int dk_set(const char *path, const char *key, const char *value)
+/* Without a value the last line with the key is removed; *gone tells if one was. */
+static int dk_write(const char *path, const char *key, const char *value, int *gone)
 {
 	char real[PATH_MAX], tmp[PATH_MAX + 8];
 	size_t len = 0, at = 0, cut = 0, klen, vlen;
@@ -411,6 +429,8 @@ int dk_set(const char *path, const char *key, const char *value)
 	if (!realpath(path, real)) {
 		if (errno != ENOENT)
 			return -1;
+		if (!value)
+			return 0;
 		if (snprintf(real, sizeof real, "%s", path) >= (int)sizeof real) {
 			errno = ENAMETOOLONG;
 			return -1;
@@ -438,8 +458,17 @@ int dk_set(const char *path, const char *key, const char *value)
 		if (!*s)
 			break;
 	}
+	if (!hit && !value) {
+		free(text);
+		return 0;
+	}
 	if (!hit)
 		at = len;
+	if (!value) {
+		cut += (size_t)crlf;
+		cut += text[at + cut] == '\n';
+		*gone = 1;
+	}
 	snprintf(tmp, sizeof tmp, "%s.XXXXXX", real);
 	fd = mkostemp(tmp, O_CLOEXEC);
 	f = fd < 0 ? NULL : fdopen(fd, "w");
@@ -457,7 +486,8 @@ int dk_set(const char *path, const char *key, const char *value)
 		fwrite(text, 1, at, f);
 	if (!hit && len && text[len - 1] != '\n')
 		fputc('\n', f);
-	fprintf(f, "%s = %s", key, value);
+	if (value)
+		fprintf(f, "%s = %s", key, value);
 	if (hit)
 		fwrite(text + at + cut, 1, len - at - cut, f);
 	else
@@ -474,6 +504,21 @@ int dk_set(const char *path, const char *key, const char *value)
 		return -1;
 	}
 	return 0;
+}
+
+int dk_set(const char *path, const char *key, const char *value)
+{
+	return dk_write(path, key, value, NULL);
+}
+
+int dk_unset(const char *path, const char *key)
+{
+	int gone, bad;
+	do {
+		gone = 0;
+		bad = dk_write(path, key, NULL, &gone);
+	} while (gone && !bad);
+	return bad;
 }
 
 /* --------------------------------------------------------------- settings */
@@ -512,7 +557,7 @@ static void dk_read_theme(const char *path, const char *name, size_t nlen)
 	t->name[nlen] = 0;
 	/* The name is shown on the screen, and written to settings. */
 	if (strspn(t->name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-	           "0123456789_-") != nlen || dk_theme_find(t->name) >= 0)
+	           "0123456789_-") != nlen || dk_choice_find(t->name) != DK_NO_THEME)
 		return;
 	for (int i = 0; i < DK_COLORS; i++) {
 		const char *h = v;
@@ -569,23 +614,64 @@ void dk_load(struct dk_config *c)
 		c->ascii = dk_switch(v);
 }
 
-int dk_save_theme(const char *own, const char *name, char *msg, size_t size)
+int dk_choice_find(const char *name)
 {
-	char shared[PATH_MAX], v[64];
-	int all = dk_path(shared, sizeof shared, "config") &&
-	          !access(shared, F_OK) && !(own && dk_get(own, "theme", v, sizeof v));
-	const char *path = all ? shared : own;
+	int i = strcasecmp(name, "shared") ? dk_theme_find(name) : DK_SHARED;
+	return i >= 0 || !strcasecmp(name, "shared") ? i : DK_NO_THEME;
+}
 
-	if (!path || !*path) {
+int dk_choice_own(const char *own)
+{
+	char v[64];
+	int i = own && *own && dk_get(own, "theme", v, sizeof v) ? dk_theme_find(v) : -1;
+	return i < 0 ? DK_SHARED : i;
+}
+
+int dk_choice_next(int choice, int step)
+{
+	int n = dk_theme_count() + 1;
+	return (choice + 1 + step + n) % n - 1;
+}
+
+/* The shared theme is read anew, as another program may have changed it. */
+int dk_choice_theme(int choice)
+{
+	char path[PATH_MAX], v[64];
+	if (choice < 0)
+		choice = dk_path(path, sizeof path, "config") &&
+		         dk_get(path, "theme", v, sizeof v) ? dk_theme_find(v) : 0;
+	return choice < 0 || choice >= dk_theme_count() ? 0 : choice;
+}
+
+const char *dk_choice_name(int choice, char *out, size_t size)
+{
+	snprintf(out, size, choice < 0 ? "shared (%s)" : "%s",
+	         dk_theme_get(dk_choice_theme(choice))->name);
+	return out;
+}
+
+int dk_choice_save(const char *own, int choice, int for_all, char *msg, size_t size)
+{
+	char shared[PATH_MAX];
+	const char *name = dk_theme_get(choice)->name;
+	int bad = 0;
+
+	for_all = for_all && choice >= 0;
+	if ((own && !*own) || !dk_path(shared, sizeof shared, "config")) {
 		snprintf(msg, size, "not saved: no home directory");
-		return -1;
+		return DK_NO_THEME;
 	}
-	if (dk_set(path, "theme", name)) {
+	if (for_all)
+		bad = dk_set(shared, "theme", name);
+	if (!bad && own)
+		bad = choice < 0 || for_all ? dk_unset(own, "theme") : dk_set(own, "theme", name);
+	if (bad) {
 		snprintf(msg, size, "not saved: %s", strerror(errno));
-		return -1;
+		return DK_NO_THEME;
 	}
-	snprintf(msg, size, all ? "saved for all dc programs" : "saved");
-	return 0;
+	snprintf(msg, size, "%s", for_all ? "saved for all dc programs" :
+	         choice < 0 ? "as in the other dc programs" : "saved for this program");
+	return for_all ? DK_SHARED : choice;
 }
 
 /* ----------------------------------------------------------------- colors */
