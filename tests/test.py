@@ -22,7 +22,8 @@ import time
 
 PROGRAM = os.path.abspath(sys.argv[1])
 THEMES = ["drift", "matrix", "snow", "fire", "stars", "life", "storm",
-          "aquarium", "aurora", "pond", "fireflies", "lanterns"]
+          "aquarium", "aurora", "pond", "fireflies", "lanterns",
+          "glitch"]
 ENV = {"TERM": "xterm-256color", "LANG": "C.UTF-8", "TZ": "UTC",
        "PATH": os.environ["PATH"], "USER": "tester"}
 END = b"\x1b[?7h\x1b[?25h\x1b[?1049l"
@@ -41,6 +42,8 @@ class Session:
     def __init__(self, size, args, env=None):
         self.cols, self.rows = size
         self.cells = {}
+        self.pens = {}  # the color of each character
+        self.pen = ""
         self.colors = set()
         self.x = self.y = 0
         self.raw = self.left = b""
@@ -91,6 +94,7 @@ class Session:
                 assert char >= " ", repr(char)
                 assert self.x < self.cols and self.y < self.rows, "outside"
                 self.cells[self.y, self.x] = char
+                self.pens[self.y, self.x] = self.pen
                 self.x += 1
                 data = data[size:]
         self.left = data
@@ -106,11 +110,19 @@ class Session:
             self.cells = {}
         elif command == b"m" and args != "0":
             self.colors.add(args)
+            color = re.match(r"38;5;\d+|38;2;\d+;\d+;\d+|[39]\d(?=;|$)", args)
+            self.pen = color[0] if color else self.pen
 
     def screen(self):
         return "\n".join("".join(self.cells.get((y, x), " ")
                                  for x in range(self.cols))
                          for y in range(self.rows))
+
+    def pens_of(self, pattern):
+        """The colors that the text matching this has on the screen."""
+        found = re.search(pattern, self.screen())
+        return {self.pens[divmod(i, self.cols + 1)]
+                for i in range(*found.span())} if found else set()
 
     def finish(self, how=b"q"):
         """End it with a key or a signal; returns the exit status."""
@@ -173,8 +185,26 @@ for key in b"\x1b[C", b"\x1b[C", b"\x1b[D":
 check("arrow keys switch themes", session.finish() == 0 and
       b"matrix 80x24:" in session.raw, session.raw[-200:])
 
-# the line below the text
 CLOCK = r"\d\d:\d\d"
+
+# the colors of the theme before must not stay on the screen
+for name, env in {"true color": {"COLORTERM": "truecolor"}, "256 colors": {},
+                  "16 colors": {"TERM": "linux"}}.items():
+    bad = []
+    for i, theme in enumerate(THEMES):
+        fresh = Session((80, 24), ["-t", theme, "hello"], env)
+        later = Session((80, 24), ["-t", THEMES[i - 1], "hello"], env)
+        good = fresh.read(0.3).pens_of(CLOCK)
+        later.read(0.1)
+        os.write(later.fd, b"\x1b[C")
+        seen = later.read(0.3).pens_of(CLOCK)
+        if len(good) != 1 or seen != good:
+            bad.append((theme, good, seen))
+        if fresh.finish() or later.finish():
+            bad.append((theme, "does not end well"))
+    check("all colors change with the theme in " + name, not bad, bad)
+
+# the line below the text
 DATE = r"[A-Z][a-z]{2} \d\d [A-Z][a-z]{2}"
 UPTIME = r"(\d+d \d+h|\d+h \d+m|\d+m)"
 for args, pattern in {
@@ -212,6 +242,11 @@ for name, args, env, good in [
             break
     else:
         check(name, True)
+session, status = show("-t", "fire", "hello", size=(120, 30))
+seen = {int(x) for args in session.colors for x in re.findall("8;5;(\\d+)", args)}
+check("fire can be read in tmux with 8 colors", status == 0 and
+      seen & set(range(226, 231)) and not seen & set(range(215, 226)), seen)
+
 # colors shared by the dc programs
 with tempfile.TemporaryDirectory() as home:
     os.mkdir(home + "/dc")
