@@ -31,7 +31,7 @@
 #define DCKIT_IMPLEMENTATION
 #include "dckit.h"
 
-#define VERSION     "1.10.0"
+#define VERSION     "1.11.0"
 #define MAX_COLS    512
 #define MAX_ROWS    200
 #define MAX_CELLS   (MAX_COLS * MAX_ROWS)
@@ -2757,6 +2757,113 @@ static void lanterns_step(void)
 	night_sky(top / 2, LAKE_STAR);
 }
 
+/* --- glitch: a bad signal tears the letters --- */
+
+#define MAX_SCRAPS 14
+enum { CORE = 1, LEFT, RIGHT, DUST };
+
+/* Bars of color and bits of text around the letters. */
+static struct { int x, y, w, color; } scraps[MAX_SCRAPS];
+static int nscraps, burst, quiet; /* frames until it is over or begins */
+static int spread;                /* how far the colors are apart, more */
+static int16_t tear[MAX_ROWS * 2]; /* how far each row of the text has slipped */
+static uint32_t scrap_seed;
+
+static void glitch_init(void)
+{
+	int thin = text_scale == 1; /* strong edges would hide thin letters */
+
+	palette[CORE]  = RGB(238, 238, 238);
+	palette[LEFT]  = thin ? RGB(0, 115, 125) : RGB(0, 215, 215);
+	palette[RIGHT] = thin ? RGB(145, 0, 40) : RGB(255, 0, 95);
+	palette[DUST]  = RGB(95, 95, 110);
+	palette[INFO_COLOR] = RGB(135, 150, 160);
+	center_text();
+	burst = fps;
+	quiet = fps * 2;
+}
+
+/* Another way for the picture to be broken; `force` is 1 to 4. */
+static void break_picture(int force)
+{
+	int far = text_w * force / 24 + 1, y = 0;
+
+	while (y < height) {
+		int slip = rnd(5) < 2 ? (int)rnd(far * 2 + 1) - far : 0;
+		int end = y + 2 * (1 + (int)rnd(text_scale + 1));
+		for (; y < end && y < height; y++)
+			tear[y] = slip;
+	}
+	spread = rnd(force * text_scale / 2 + 1);
+	nscraps = small_text ? 0 : clamp(rows * force / 8, 1, MAX_SCRAPS);
+	for (int i = 0; i < nscraps; i++) {
+		scraps[i].x = rnd(cols);
+		scraps[i].y = clamp(text_y - text_h / 4 + (int)rnd(text_h * 3 / 2),
+				    0, height - 1) & ~1;
+		scraps[i].w = 1 + rnd(cols / 8 + 1);
+		scraps[i].color = LEFT + rnd(3);
+	}
+	scrap_seed = rnd(1u << 31);
+}
+
+/* The letters in one color, `by` pixels to the side of where they are. */
+static void draw_torn(int by, int color)
+{
+	FOR_TEXT(x, y, p) {
+		int to = text_x + x + tear[y] + by;
+		(void)p;
+		if (to >= 0 && to < cols)
+			canvas[(text_y + y) * cols + to] = color;
+	}
+}
+
+static void glitch_step(void)
+{
+	static const char junk[] = "#%&/\\<>=+*!?01";
+	int apart = clamp((text_scale + 1) / 3, 1, 4);
+
+	if (time_to_move()) {
+		move_text();
+		burst = fps;
+	} else if (burst) {
+		burst--;
+	} else if (!quiet--) {
+		burst = 2 + rnd(fps);
+		quiet = fps + rnd(fps * 5);
+	}
+	/* Each picture stays for two frames, and between the bursts nothing
+	 * changes. Only small parts of the screen do: nothing here flashes. */
+	if (!burst) {
+		memset(tear, 0, sizeof(tear));
+		nscraps = spread = 0;
+	} else if (burst & 1) {
+		break_picture(clamp(burst * 4 / fps, 1, 4));
+	}
+
+	if (small_text) {
+		FOR_TEXT(x, y, p)
+			canvas[p] = tear[(x * 2) % height] ? LEFT + (x & 1) : CORE;
+		compose();
+		return;
+	}
+	if (color_mode != C_NONE) { /* could not be told from the letters */
+		for (int i = 0; i < nscraps; i += 2)
+			for (int k = 0; k < 2; k++)
+				memset(canvas + (scraps[i].y + k) * cols + scraps[i].x,
+				       scraps[i].color,
+				       clamp(scraps[i].w, 0, cols - scraps[i].x));
+		draw_torn(-apart - spread, LEFT);
+		draw_torn(apart + spread, RIGHT);
+	}
+	draw_torn(0, CORE);
+	compose();
+	for (int i = 1; i < nscraps; i += 2)
+		for (int k = 0; k < scraps[i].w && scraps[i].x + k < cols; k++)
+			overlay(scraps[i].x + k, scraps[i].y / 2,
+				junk[hash(scrap_seed + i * 512 + k) %
+				     (sizeof(junk) - 1)], scraps[i].color);
+}
+
 static const struct theme {
 	const char *name, *about;
 	int fps, percent; /* how much of the screen the text may fill */
@@ -2786,6 +2893,8 @@ static const struct theme {
 	  8, 90, fireflies_init, fireflies_step },
 	{ "lanterns", "paper lanterns rise over a lake",
 	  6, 90, lanterns_init, lanterns_step },
+	{ "glitch", "a bad signal tears the letters",
+	  10, 90, glitch_init, glitch_step },
 };
 #define NTHEMES  ARRAY_LEN(themes)
 

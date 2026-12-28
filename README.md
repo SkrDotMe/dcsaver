@@ -1,7 +1,7 @@
 # dcsaver
 
 A lightweight terminal screensaver for Linux, written in plain C. It shows the
-host name, or any text you give it, in large letters with twelve animated themes,
+host name, or any text you give it, in large letters with thirteen animated themes,
 and the user name, the date and the time below it. It works well over SSH and
 needs nothing but libc.
 
@@ -11,10 +11,12 @@ needs nothing but libc.
 | ![fire](screenshots/fire.png) | ![stars, with a large clock](screenshots/only-clock.png) | ![life](screenshots/life.png) |
 | ![storm](screenshots/storm.png) | ![aquarium](screenshots/aquarium.png) | ![aurora, with load and uptime](screenshots/aurora.png) |
 | ![pond](screenshots/pond.png) | ![fireflies](screenshots/fireflies.png) | ![lanterns](screenshots/lanterns.png) |
+| ![glitch](screenshots/glitch.png) | | |
 
 Screenshots from Windows Terminal. First row: `drift`, `matrix`, `snow`; second
 row: `fire`, `stars` with `--only-clock`, `life`; third row: `storm`, `aquarium`,
-`aurora` with `--load --uptime`; fourth row: `pond`, `fireflies`, `lanterns`.
+`aurora` with `--load --uptime`; fourth row: `pond`, `fireflies`, `lanterns`; last row:
+`glitch`.
 
 ## Download
 
@@ -81,6 +83,7 @@ start dcsaver directly, because it needs a terminal.
 | `pond` | koi, water lilies and slow ripples |
 | `fireflies` | a meadow in a summer night |
 | `lanterns` | paper lanterns rise over a lake |
+| `glitch` | a bad signal tears the letters |
 
 | Option | |
 |---|---|
