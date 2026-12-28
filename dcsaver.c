@@ -65,6 +65,7 @@ static uint32_t back[MAX_CELLS], front[MAX_CELLS];
 #define CELL(ch, fg, bg) \
 	((uint32_t)(ch) | (uint32_t)(fg) << 16 | (uint32_t)(bg) << 24)
 #define BLANK     CELL(' ', 0, 0)
+#define UNKNOWN   0xffffffffu            /* what the terminal shows there */
 #define CH_UPPER  0x2580
 #define CH_LOWER  0x2584
 #define CH_FULL   0x2588
@@ -1813,7 +1814,9 @@ static void fire_init(void)
 {
 	gradient(FLAME, 4, RGB(70, 10, 0), RGB(205, 50, 0));
 	gradient(FLAME + 3, 4, RGB(205, 50, 0), RGB(255, 160, 20));
-	text_gradient(COAL, COAL_LEVELS, RGB(255, 250, 200), RGB(255, 200, 60));
+	/* tmux and screen may have to do with 8 colors without telling so. They
+	 * would turn a darker gold than this into red, as the flames are. */
+	text_gradient(COAL, COAL_LEVELS, RGB(255, 250, 200), RGB(255, 238, 80));
 	palette[INFO_COLOR] = RGB(215, 135, 60);
 	memset(layer, 0, cols * height); /* heat */
 	center_text();
@@ -2316,8 +2319,9 @@ static void aurora_init(void)
 			palette[n] = c;
 			curtain[g][i] = c.r | c.g | c.b ? n : 0;
 		}
+	/* nearly white, so that it stays white if tmux has only 8 colors */
 	gradient(FROST, FROST_LEVELS, RGB(255, 255, 255),
-		 color_mode == C_16 ? RGB(255, 255, 255) : RGB(165, 235, 225));
+		 color_mode == C_16 ? RGB(255, 255, 255) : RGB(200, 228, 232));
 	palette[INFO_COLOR] = RGB(150, 190, 185);
 	center_text();
 	aurora_start = rnd(1 << 14);
@@ -2805,6 +2809,13 @@ static void start_theme(void)
 	measure_box();
 	t->init();
 	build_palette();
+
+	/* The same numbers are other colors from now on, so everything has to
+	 * be sent again, but empty cells are black in all themes. */
+	for (int i = 0; i < cols * rows; i++)
+		if (front[i] != BLANK)
+			front[i] = UNKNOWN;
+	pen_fg = pen_bg = -1;
 }
 
 /* Keep the time and the other values current. When that changes the width, the
@@ -2866,8 +2877,8 @@ static void get_size(void)
 static void reset_screen(void)
 {
 	get_size();
-	memset(front, 0xff, (size_t)cols * rows * sizeof(*front));
-	pen_fg = pen_bg = -1;
+	for (int i = 0; i < cols * rows; i++)
+		front[i] = UNKNOWN;
 	start_theme();
 }
 
